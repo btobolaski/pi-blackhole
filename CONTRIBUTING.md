@@ -21,7 +21,7 @@ workflow we use for issues, pull requests, and releases.
 
 ## Development setup
 
-This project uses [pnpm](https://pnpm.io/) only.
+This project uses [pnpm](https://pnpm.io/) only. If you use Nix, run `nix develop` to get Node.js and pnpm. The `.envrc` can load the same shell with direnv.
 
 ```bash
 pnpm install

@@ -15,7 +15,7 @@ pnpm check         # typecheck + lint
 
 - CI order: `build` → `typecheck` → `lint` → `test` → `format:check` (.github/workflows/ci.yml).
 - pre-commit: lint-staged (now in `package.json:lint-staged`) + typecheck. pre-push: typecheck + test.
-- pnpm only (`packageManager: pnpm@12.10.0`). TypeScript pinned to 6.0.3 for @typescript-eslint v8 compat — never bump TS alone.
+- pnpm only (`packageManager: pnpm@12.9.0`). TypeScript pinned to 6.0.3 for @typescript-eslint v8 compat — never bump TS alone.
 - `oxfmt` config and `lint-staged` live in `package.json`; `.oxfmtignore` stays at root.
 - `postinstall` (`scripts/prepare.mjs`) builds `dist/` via tsup for git installs; `tsup` is in production dependencies so installs that omit devDependencies can still build. Published tarballs already contain `dist/index.js`, so the hook skips rebuilding. Build failures fail installation; git-hook setup remains best-effort.
 
