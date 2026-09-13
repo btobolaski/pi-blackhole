@@ -89,8 +89,8 @@ function cacheKey(
   allowedEntryIds: Set<string> | undefined,
 ): string {
   let hash = `${sessionFile}::${full}`;
-  if (allowedEntryIds && allowedEntryIds.size > 0) {
-    // Include the full set as sorted JSON for collision-free caching
+  if (allowedEntryIds) {
+    // An empty allow-list must not share the unrestricted cache key.
     hash += `::${JSON.stringify([...allowedEntryIds].sort())}`;
   }
   return hash;
@@ -185,7 +185,7 @@ export const loadAllMessages = (
   full: boolean,
   allowedEntryIds?: Set<string>,
 ): LoadedMessages => {
-  // Check cache first (same sessionFile + full flag + lineage size — approximate)
+  // Cache by file, render mode, and exact lineage allow-list.
   const cached = getCached(sessionFile, full, allowedEntryIds);
   if (cached) return cached;
 

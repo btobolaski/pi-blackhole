@@ -110,6 +110,30 @@ describe("loadAllMessages", () => {
   });
 });
 
+it.each([true, false])(
+  "separates empty allow-lists from unfiltered loads (unfiltered first: %s)",
+  (unfilteredFirst) => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-vcc-load-empty-filter-"));
+    const file = join(dir, "session.jsonl");
+    try {
+      writeFileSync(
+        file,
+        JSON.stringify({
+          type: "message",
+          id: "m1",
+          message: { role: "user", content: "abandoned branch" },
+        }) + "\n",
+      );
+      const empty = new Set<string>();
+      loadAllMessages(file, false, unfilteredFirst ? undefined : empty);
+      const result = loadAllMessages(file, false, unfilteredFirst ? empty : undefined);
+      expect(result.entryIds).toEqual(unfilteredFirst ? [] : ["m1"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
 describe("loadAllMessages large-file hardening (upstream pi-vcc #26)", () => {
   it("loads JSONL incrementally across read-chunk boundaries", () => {
     const dir = mkdtempSync(join(tmpdir(), "pi-vcc-load-chunked-"));

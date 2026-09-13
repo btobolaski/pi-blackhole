@@ -3,8 +3,7 @@ export interface LineageEntryLike {
 }
 
 export interface LineageSessionManagerLike {
-  getBranch: () => LineageEntryLike[];
-  getEntries?: () => LineageEntryLike[];
+  getBranch: () => LineageEntryLike[] | undefined | null;
 }
 
 export const getActiveLineageEntryIds = (
@@ -12,17 +11,9 @@ export const getActiveLineageEntryIds = (
 ): Set<string> => {
   try {
     const branch = sessionManager.getBranch() ?? [];
-    if (branch.length > 0) {
-      return new Set(branch.map((e) => e.id).filter((id): id is string => Boolean(id)));
-    }
+    return new Set(branch.map((entry) => entry.id).filter((id): id is string => Boolean(id)));
   } catch {
-    // fall through to defensive fallback
-  }
-
-  try {
-    const all = sessionManager.getEntries?.() ?? [];
-    return new Set(all.map((e) => e.id).filter((id): id is string => Boolean(id)));
-  } catch {
+    // A missing lineage must never widen recall to abandoned branches.
     return new Set();
   }
 };

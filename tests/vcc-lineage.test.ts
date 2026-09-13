@@ -9,25 +9,24 @@ describe("getActiveLineageEntryIds", () => {
     expect([...ids]).toEqual(["a", "b", "c"]);
   });
 
-  it("falls back to getEntries when getBranch throws", () => {
-    const ids = getActiveLineageEntryIds({
-      getBranch: () => {
-        throw new Error("boom");
-      },
-      getEntries: () => [{ id: "x" }, { id: "y" }],
-    });
-    expect([...ids]).toEqual(["x", "y"]);
-  });
+  it.each([{ branch: [] }, { branch: undefined }, { branch: null }])(
+    "does not widen an absent branch ($branch)",
+    ({ branch }) => {
+      const manager = {
+        getBranch: () => branch,
+        getEntries: () => [{ id: "abandoned" }],
+      };
+      expect([...getActiveLineageEntryIds(manager)]).toEqual([]);
+    },
+  );
 
-  it("returns empty set when both branch and entries are unavailable", () => {
-    const ids = getActiveLineageEntryIds({
+  it("does not fall back to all entries when getBranch throws", () => {
+    const manager = {
       getBranch: () => {
         throw new Error("boom");
       },
-      getEntries: () => {
-        throw new Error("boom2");
-      },
-    });
-    expect(ids.size).toBe(0);
+      getEntries: () => [{ id: "abandoned" }],
+    };
+    expect([...getActiveLineageEntryIds(manager)]).toEqual([]);
   });
 });

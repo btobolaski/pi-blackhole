@@ -88,6 +88,19 @@ describe("recall scope is implicit lineage", () => {
     }
   });
 
+  it("returns no history after moving the active branch to the root", async () => {
+    const { dir, file } = makeSession();
+    try {
+      const tool = register();
+      // A prior recall caches the unfiltered global index for the same file.
+      await invoke(tool, file, { refs: "#0" });
+      const result = await invoke(tool, file, { query: "secret" }, []);
+      expect(result).toContain("No matches");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("opens refs and searches within them", async () => {
     const { dir, file } = makeSession();
     try {

@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- Recall never falls back to abandoned branches when the active lineage is empty or unavailable.
+
 ---
 
 ## [0.6.2] - 2026-12-28

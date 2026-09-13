@@ -16,7 +16,7 @@ recall({
 })
 ```
 
-Removed: `expand`, `mode`, `scope`, `context`, `touched`. There is no `scope` parameter or token; the active lineage is the only mode and is implicit.
+Removed: `expand`, `mode`, `scope`, `context`, `touched`. There is no `scope` parameter or token; the active lineage is the only mode and is implicit. If the active lineage is empty or unavailable, recall does not search other branches.
 
 - `query` is search text. It parses only **leading** refs; `github issue #123 resolution` remains a text search.
 - `refs` accepts a single string or an array. A string is parsed as a tolerant list: valid refs are processed even when another token is invalid, and the invalid tokens are reported. A JSON-array string produced by a provider is normalized to the same array.
