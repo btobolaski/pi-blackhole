@@ -326,7 +326,7 @@ function pendingBufferedObservations(pending: PendingOMState): Observation[] {
  * Pressure gate for the dropper: the pool is full enough that it should be
  * pruned even though no new observation or reflection data has arrived.
  *
- * The basis is `observationsPoolMaxTokens` — the same maximum the footer
+ * The basis is `observationsPoolMaxTokens` — the same maximum the status widget's
  * P gauge and `/blackhole-memory` divide by — not `reflectorInputMaxTokens`,
  * which only sizes reflector/dropper prompts. Both configured fractions have to
  * clear, so the effective trigger is

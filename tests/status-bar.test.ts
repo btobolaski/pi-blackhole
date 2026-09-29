@@ -1,5 +1,5 @@
 /**
- * Tests for the footer status bar (src/om/status-bar.ts).
+ * Tests for the below-editor status widget (src/om/status-bar.ts).
  *
  * Covers: gauge rendering (fill, warning state), the memory === false gate
  * that hides the O/P gauges, worker lifecycle derived
@@ -80,7 +80,11 @@ interface Harness {
     consolidationInFlight: boolean;
     consolidationPhase: string | undefined;
   };
-  setStatus: ReturnType<typeof vi.fn>;
+  setWidget: ReturnType<
+    typeof vi.fn<
+      (key: string, content: string[] | undefined, options?: { placement: string }) => void
+    >
+  >;
   ctx: Record<string, unknown>;
   entries: () => unknown[];
   setEntries: (entries: unknown[]) => void;
@@ -112,21 +116,22 @@ function setup(configOverrides: Record<string, unknown> = {}): Harness {
   };
   registerStatusBar(pi as never, runtime as never);
 
-  const setStatus = vi.fn();
+  const setWidget =
+    vi.fn<(key: string, content: string[] | undefined, options?: { placement: string }) => void>();
   // Theme records the style name so tests can assert warning vs dim.
   const theme = { fg: (style: string, text: string) => `${style}:${text}` };
   let branch: unknown[] = [];
   const ctx = {
-    ui: { setStatus, theme },
+    ui: { setWidget, theme },
     sessionManager: { getBranch: () => branch },
     model: { contextWindow: 200_000 },
   };
   const start = handlers["session_start"];
   if (!start) throw new Error("session_start handler was not registered");
   const lastStatus = () => {
-    const calls = setStatus.mock.calls;
-    const last = calls[calls.length - 1] as [string, string | undefined] | undefined;
-    return last?.[1];
+    const calls = setWidget.mock.calls;
+    const last = calls[calls.length - 1];
+    return last?.[1]?.[0];
   };
   return {
     fire: async (event: string, ...args: unknown[]) => {
@@ -135,7 +140,7 @@ function setup(configOverrides: Record<string, unknown> = {}): Harness {
       await handler(...args);
     },
     runtime,
-    setStatus,
+    setWidget,
     ctx,
     entries: () => branch,
     setEntries: (e: unknown[]) => {
@@ -176,7 +181,7 @@ describe("status bar", () => {
       const ctx = {
         ...h.ctx,
         hasUI: true,
-        ui: { setStatus: h.setStatus, theme: unavailableTheme() },
+        ui: { setWidget: h.setWidget, theme: unavailableTheme() },
       };
       await h.fire("session_start", {}, ctx);
       expect(h.lastStatus()).toBe("bh O▕░░░░░░░░▏  P▕░░░░░░░░▏  X▕░░░░░░░░▏");
@@ -185,7 +190,7 @@ describe("status bar", () => {
     it("does not throw from the idle timer when the theme becomes unavailable", async () => {
       const h = setup();
       const ui = {
-        setStatus: h.setStatus,
+        setWidget: h.setWidget,
         theme: { fg: (_style: string, text: string) => text },
       };
       await h.fire("session_start", {}, { ...h.ctx, hasUI: true, ui });
@@ -198,7 +203,7 @@ describe("status bar", () => {
     it("renders plain status when the theme getter throws", async () => {
       const h = setup();
       const ui = {
-        setStatus: h.setStatus,
+        setWidget: h.setWidget,
         get theme() {
           throw new Error("Theme not initialized. Call initTheme() first.");
         },
@@ -209,7 +214,7 @@ describe("status bar", () => {
 
     it("renders plain status when no theme is provided", async () => {
       const h = setup();
-      await h.fire("session_start", {}, { ...h.ctx, ui: { setStatus: h.setStatus } });
+      await h.fire("session_start", {}, { ...h.ctx, ui: { setWidget: h.setWidget } });
       expect(h.lastStatus()).toBe("bh O▕░░░░░░░░▏  P▕░░░░░░░░▏  X▕░░░░░░░░▏");
     });
 
@@ -221,7 +226,7 @@ describe("status bar", () => {
           return `${this.prefix}:${style}:${text}`;
         },
       };
-      await h.fire("session_start", {}, { ...h.ctx, ui: { setStatus: h.setStatus, theme } });
+      await h.fire("session_start", {}, { ...h.ctx, ui: { setWidget: h.setWidget, theme } });
       expect(h.lastStatus()).toContain("themed:success:bh");
     });
 
@@ -240,7 +245,7 @@ describe("status bar", () => {
       await h.fire(
         "session_start",
         {},
-        { ...h.ctx, hasUI: true, ui: { setStatus: h.setStatus, theme } },
+        { ...h.ctx, hasUI: true, ui: { setWidget: h.setWidget, theme } },
       );
       expect(h.lastStatus()).toContain("proxy-receiver:success:bh");
     });
@@ -249,7 +254,7 @@ describe("status bar", () => {
       // A bridge may hand out a partially built theme object: truthy, so the
       // `t ? ...` branch is taken, but `fg` is still missing.
       const h = setup();
-      const ui = { setStatus: h.setStatus, theme: {} };
+      const ui = { setWidget: h.setWidget, theme: {} };
       await h.fire("session_start", {}, { ...h.ctx, hasUI: true, ui });
       expect(h.lastStatus()).toBe("bh O▕░░░░░░░░▏  P▕░░░░░░░░▏  X▕░░░░░░░░▏");
     });
@@ -257,7 +262,7 @@ describe("status bar", () => {
     it("re-renders with the new theme after the theme changes", async () => {
       const h = setup();
       const ui = {
-        setStatus: h.setStatus,
+        setWidget: h.setWidget,
         theme: { fg: (style: string, text: string) => `A-${style}:${text}` },
       };
       await h.fire("session_start", {}, { ...h.ctx, hasUI: true, ui });
@@ -274,7 +279,7 @@ describe("status bar", () => {
       // succeeds while calling it still throws until the host is initialized.
       const h = setup();
       const ui = {
-        setStatus: h.setStatus,
+        setWidget: h.setWidget,
         theme: {
           fg: () => {
             throw new Error("Theme not initialized. Call initTheme() first.");
@@ -288,7 +293,7 @@ describe("status bar", () => {
     it("does not throw from the idle timer when a theme fg throws at call time", async () => {
       const h = setup();
       const ui = {
-        setStatus: h.setStatus,
+        setWidget: h.setWidget,
         theme: { fg: (style: string, text: string) => `S-${style}:${text}` },
       };
       await h.fire("session_start", {}, { ...h.ctx, hasUI: true, ui });
@@ -314,7 +319,7 @@ describe("status bar", () => {
       await h.fire(
         "session_start",
         {},
-        { ...h.ctx, hasUI: true, ui: { setStatus: h.setStatus, theme } },
+        { ...h.ctx, hasUI: true, ui: { setWidget: h.setWidget, theme } },
       );
       expect(h.lastStatus()).toBe("bh O▕░░░░░░░░▏  P▕░░░░░░░░▏  X▕░░░░░░░░▏");
       ready = true;
@@ -326,7 +331,7 @@ describe("status bar", () => {
       vi.mocked(debugLog).mockClear();
       const h = setup();
       const ui = {
-        setStatus: h.setStatus,
+        setWidget: h.setWidget,
         theme: {
           fg: () => {
             throw new Error("Theme not initialized. Call initTheme() first.");
@@ -348,7 +353,7 @@ describe("status bar", () => {
       let ready = false;
       const theme = { fg: (style: string, text: string) => `${style}:${text}` };
       const ui = {
-        setStatus: h.setStatus,
+        setWidget: h.setWidget,
         get theme() {
           if (!ready) throw new Error("Theme not initialized. Call initTheme() first.");
           return theme;
@@ -365,7 +370,7 @@ describe("status bar", () => {
       let ready = true;
       const theme = { fg: (_style: string, text: string) => text };
       const ui = {
-        setStatus: h.setStatus,
+        setWidget: h.setWidget,
         get theme() {
           if (!ready) throw new Error("Theme not initialized. Call initTheme() first.");
           return theme;
@@ -387,7 +392,7 @@ describe("status bar", () => {
       let ready = true;
       const theme = { fg: (_style: string, text: string) => text };
       const ui = {
-        setStatus: h.setStatus,
+        setWidget: h.setWidget,
         get theme() {
           if (!ready) throw new Error("Theme not initialized. Call initTheme() first.");
           return theme;
@@ -401,6 +406,21 @@ describe("status bar", () => {
       expect(() => vi.advanceTimersByTime(5_000)).not.toThrow();
       expect(h.lastStatus()).toBe("bh O▕░░░░░░░░▏  P▕░░░░░░░░▏  X▕░░░░░░░░▏");
     });
+  });
+
+  it("renders Blackhole below the editor", async () => {
+    const h = setup();
+    await h.fire("session_start", {}, h.ctx);
+    expect(h.setWidget).toHaveBeenCalledWith("blackhole", [expect.stringContaining("success:bh")], {
+      placement: "belowEditor",
+    });
+  });
+
+  it("does not fall back to the footer when widgets are unavailable", async () => {
+    const h = setup();
+    const setStatus = vi.fn();
+    await h.fire("session_start", {}, { ...h.ctx, ui: { setStatus } });
+    expect(setStatus).not.toHaveBeenCalled();
   });
 
   describe("gauges", () => {
@@ -587,9 +607,9 @@ describe("status bar", () => {
       const h = setup();
       h.setEntries([msg("e1", 1_000)]);
       await h.fire("session_start", {}, h.ctx);
-      const before = h.setStatus.mock.calls.length;
+      const before = h.setWidget.mock.calls.length;
       await vi.advanceTimersByTimeAsync(5_000);
-      expect(h.setStatus.mock.calls.length).toBe(before);
+      expect(h.setWidget.mock.calls.length).toBe(before);
     });
 
     it("re-writes the status on a new session even when the string matches", async () => {
@@ -617,9 +637,9 @@ describe("status bar", () => {
       h.runtime.consolidationInFlight = true;
       h.runtime.consolidationPhase = "observer";
       await h.fire("agent_end", {}, h.ctx);
-      const before = h.setStatus.mock.calls.length;
+      const before = h.setWidget.mock.calls.length;
       await vi.advanceTimersByTimeAsync(80);
-      expect(h.setStatus.mock.calls.length).toBeGreaterThan(before);
+      expect(h.setWidget.mock.calls.length).toBeGreaterThan(before);
     });
 
     it("picks up a pipeline launched between events, with no event after it", async () => {
@@ -797,7 +817,7 @@ describe("status bar", () => {
       h.setEntries([msg("e1", 1_000)]);
       await h.fire("session_start", {}, h.ctx);
       await h.fire("agent_end", {}, h.ctx);
-      for (const call of h.setStatus.mock.calls) expect(call[1]).toBeUndefined();
+      for (const call of h.setWidget.mock.calls) expect(call[1]).toBeUndefined();
     });
 
     it("writes nothing while statusBar is false, even with memory false", async () => {
@@ -805,32 +825,32 @@ describe("status bar", () => {
       h.setEntries([msg("e1", 20_000)]);
       await h.fire("session_start", {}, h.ctx);
       await h.fire("agent_end", {}, h.ctx);
-      for (const call of h.setStatus.mock.calls) expect(call[1]).toBeUndefined();
+      for (const call of h.setWidget.mock.calls) expect(call[1]).toBeUndefined();
     });
 
     it("writes nothing when hasUI is false, even with memory false", async () => {
       const h = setup({ memory: false });
       h.setEntries([msg("e1", 20_000)]);
       await h.fire("session_start", {}, { ...h.ctx, hasUI: false });
-      expect(h.setStatus).not.toHaveBeenCalled();
+      expect(h.setWidget).not.toHaveBeenCalled();
     });
 
-    it("clears the footer when statusBar is turned off mid-session", async () => {
+    it("clears the widget when statusBar is turned off mid-session", async () => {
       const h = setup();
       h.setEntries([msg("e1", 1_000)]);
       await h.fire("session_start", {}, h.ctx);
       expect(h.lastStatus()).toContain("success:bh");
       h.runtime.config.statusBar = false;
       await h.fire("agent_end", {}, h.ctx);
-      expect(h.lastStatus()).toBeUndefined();
+      expect(h.setWidget).toHaveBeenLastCalledWith("blackhole", undefined);
     });
 
-    it("clears the footer on session_shutdown", async () => {
+    it("clears the widget on session_shutdown", async () => {
       const h = setup();
       h.setEntries([msg("e1", 1_000)]);
       await h.fire("session_start", {}, h.ctx);
       await h.fire("session_shutdown", {});
-      expect(h.lastStatus()).toBeUndefined();
+      expect(h.setWidget).toHaveBeenLastCalledWith("blackhole", undefined);
     });
 
     it("does not render or start polling when ctx.hasUI is false", async () => {
@@ -838,7 +858,7 @@ describe("status bar", () => {
       h.setEntries([msg("e1", 1_000)]);
       const timersBefore = vi.getTimerCount();
       await h.fire("session_start", {}, { ...h.ctx, hasUI: false });
-      expect(h.setStatus).not.toHaveBeenCalled();
+      expect(h.setWidget).not.toHaveBeenCalled();
       expect(vi.getTimerCount()).toBe(timersBefore);
     });
 
@@ -847,7 +867,7 @@ describe("status bar", () => {
       h.setEntries([msg("e1", 1_000)]);
       const timersBefore = vi.getTimerCount();
       await h.fire("session_start", {}, { ...h.ctx, ui: undefined });
-      expect(h.setStatus).not.toHaveBeenCalled();
+      expect(h.setWidget).not.toHaveBeenCalled();
       expect(vi.getTimerCount()).toBe(timersBefore);
     });
   });

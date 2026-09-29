@@ -267,12 +267,12 @@ export function livePoolObservations(entries: Entry[], pending?: PendingOMState)
  * Canonical observation-pool measurement shared by the dropper trigger — both
  * the `dropperPoolFullnessThreshold` gate and the `dropperPressureThreshold`
  * pressure basis — and the user-facing pool displays (`/blackhole-memory`,
- * the footer P gauge). All of them sum the same `livePoolObservations` set, so
+ * the status widget's P gauge). All of them sum the same `livePoolObservations` set, so
  * no surface can drift onto a different token basis or dedup rule.
  *
  * `pending` is explicit at every call site so a caller cannot obtain the
  * number without stating which universe it means: the trigger and the memory
- * command pass pending in manual mode, while the footer P gauge deliberately
+ * command pass pending in manual mode, while the status widget's P gauge deliberately
  * measures the branch alone (#120).
  *
  * Sums the stored `tokenCount` (content-only, recorded at write time with the

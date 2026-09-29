@@ -3,6 +3,7 @@
 ### Fixed
 
 - Recall never falls back to abandoned branches when the active lineage is empty or unavailable.
+- Blackhole status appears below the editor without taking up space in Pi’s footer.
 
 ---
 

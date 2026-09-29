@@ -52,7 +52,7 @@ The config file must contain **valid JSON**. A trailing comma, partial write, or
   "reflectionSupersedes": false, // Replacement notes; replaced reflections leave compaction output
   "observeOnShutdown": false,    // One bounded observer attempt before session exit
   "fullFoldAlways": true,         // Treat first compaction as full-fold boundary
-  "statusBar": true,              // Footer token gauges (O/P/X) + worker events
+  "statusBar": true,              // Below-editor token gauges (O/P/X) + worker events
   "showWorkerNotifications": true, // Routine observer/reflector/dropper progress toasts
   "observeAfterTokens": 15000,    // Token threshold for observer runs
   "reflectAfterTokens": 25000,    // Token threshold for reflector + dropper
@@ -678,7 +678,7 @@ A thinking-only entry (`{ "thinking": "low" }`, no `provider`/`id`) is never tri
 
 ### `statusBar`
 
-Show the footer status bar: three token gauges — O (transcript since last observer run), P (observation pool fill), X (context since last compaction) — plus worker spinners and `✓ +N` completion events. O and P render only while [`memory`](#memory) is `true`: with observational memory disabled the pipeline hard-returns before any observer runs, so a filling gauge would imply a note-taking pass that is never due. The gauges return on the next render after `/blackhole om-on` re-enables memory. If the host theme cannot be read or throws while formatting, the footer falls back to plain text for that render and colors resume on the next render that succeeds; Blackhole does not initialize or replace the host theme.
+Show the status widget below the editor, separate from Pi's footer: three token gauges — O (transcript since last observer run), P (observation pool fill), X (context since last compaction) — plus worker spinners and `✓ +N` completion events. O and P render only while [`memory`](#memory) is `true`: with observational memory disabled the pipeline hard-returns before any observer runs, so a filling gauge would imply a note-taking pass that is never due. The gauges return on the next render after `/blackhole om-on` re-enables memory. If the host theme cannot be read or throws while formatting, the widget falls back to plain text for that render and colors resume on the next render that succeeds; Blackhole does not initialize or replace the host theme.
 
 | Type | Default |
 |------|---------|

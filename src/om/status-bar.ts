@@ -1,6 +1,6 @@
 /**
- * Footer status bar — token gauges plus live worker events, drawn with
- * ctx.ui.setStatus("blackhole", ...).
+ * Below-editor status widget — token gauges plus live worker events, drawn with
+ * ctx.ui.setWidget("blackhole", ..., { placement: "belowEditor" }).
  *
  * Gauges: O = transcript tokens since the last observer run (fills at
  * observeAfterTokens), P = observation pool fill (fills at
@@ -19,11 +19,11 @@
  * runtime.consolidationPhase and runtime.consolidationInFlight on every
  * tick, so the consolidation pipeline needs no instrumentation.
  *
- * Ported from the standalone blackhole-status.ts footer extension. Its
+ * Ported from the standalone blackhole-status.ts widget extension. Its
  * config-file read, preset-curve copy, token-estimation mirror, and
  * threshold-inference blocks are all replaced by in-repo sources of truth.
  */
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type { Runtime, ConsolidationPhase } from "./runtime.js";
 import type { SubagentContextLike } from "../core/subagent-detector.js";
 import {
@@ -38,7 +38,7 @@ import { debugLog } from "./debug-log.js";
 
 const STATUS_KEY = "blackhole";
 // Match pi's own working spinner (pi-tui Loader): 10 braille frames at 80 ms,
-// so the footer never shows a second, out-of-sync spinner style.
+// so the widget never shows a second, out-of-sync spinner style.
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
 const SPINNER_INTERVAL_MS = 80;
 const SETTLE_MS = 5000;
@@ -72,11 +72,11 @@ interface Gauges {
 }
 
 interface StatusBarUi {
-  setStatus?: (key: string, text: string | undefined) => void;
+  setWidget?: ExtensionUIContext["setWidget"];
   theme?: ThemeShim;
 }
 
-/** Register the footer status bar. Gated by config.statusBar at render time. */
+/** Register the widget status bar. Gated by config.statusBar at render time. */
 export function registerStatusBar(pi: ExtensionAPI, runtime: Runtime): void {
   let ui: StatusBarUi | undefined;
   let model: Parameters<typeof autoCompactThreshold>[1];
@@ -104,7 +104,7 @@ export function registerStatusBar(pi: ExtensionAPI, runtime: Runtime): void {
       // so a theme initialized later, or switched mid-session, is picked up.
       return t ? { fg: t.fg.bind(t) } : EMPTY_THEME;
     } catch {
-      // Optional footer colors must not take down a background agent's timer.
+      // Optional widget colors must not take down a background agent's timer.
       return EMPTY_THEME;
     }
   }
@@ -129,16 +129,16 @@ export function registerStatusBar(pi: ExtensionAPI, runtime: Runtime): void {
   }
 
   function clearStatus(): void {
-    if (ui?.setStatus && statusWritten) ui.setStatus(STATUS_KEY, undefined);
+    if (ui?.setWidget && statusWritten) ui.setWidget(STATUS_KEY, undefined);
     statusWritten = false;
     lastRendered = undefined;
   }
 
   /**
-   * Compose the footer string for one theme. Every theme call lives here, so a
+   * Compose the widget string for one theme. Every theme call lives here, so a
    * theme that throws while formatting takes down the composition, not the caller.
    */
-  function composeFooter(t: ThemeShim, cfg: Runtime["config"], threshold: number): string {
+  function composeStatus(t: ThemeShim, cfg: Runtime["config"], threshold: number): string {
     const segments: string[] = [];
     // O and P describe observational-memory work the consolidation pipeline
     // never launches while memory === false (it hard-returns first), so a
@@ -167,7 +167,7 @@ export function registerStatusBar(pi: ExtensionAPI, runtime: Runtime): void {
   }
 
   /**
-   * Compose the footer and write it to ctx.ui.setStatus. Every render-time
+   * Compose the widget and write it to ctx.ui.setWidget. Every render-time
    * gate lives here so a config change (om-on/om-off, /blackhole settings)
    * is picked up on the next tick without re-registering.
    */
@@ -177,23 +177,23 @@ export function registerStatusBar(pi: ExtensionAPI, runtime: Runtime): void {
       clearStatus();
       return;
     }
-    if (!ui.setStatus) return;
+    if (!ui.setWidget) return;
     const cfg = runtime.config;
     const threshold = autoCompactThreshold(cfg, model);
     let s: string;
     try {
-      s = composeFooter(theme(), cfg, threshold);
+      s = composeStatus(theme(), cfg, threshold);
     } catch (error) {
       // Colors are cosmetic: a theme that throws while formatting must not take
       // down a background agent's timer. Recompose once in plain text; that pass
       // is deliberately unguarded so a failure there still surfaces. An unknown
       // style key also lands here, so record it instead of hiding it.
       debugLog("statusBar.themeRenderFailed", { error: String(error) }, cfg.debugLog === true);
-      s = composeFooter(EMPTY_THEME, cfg, threshold);
+      s = composeStatus(EMPTY_THEME, cfg, threshold);
     }
     if (s === lastRendered) return;
     lastRendered = s;
-    ui.setStatus(STATUS_KEY, s);
+    ui.setWidget(STATUS_KEY, [s], { placement: "belowEditor" });
     statusWritten = true;
   }
 

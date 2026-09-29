@@ -157,7 +157,7 @@
     "  append rebase — pressure plus useful saving at existing compactions; cadence unchanged",
     "  sessionFallback (true|false) — false by default: opt in to the session model as last-resort fallback",
     "  fullFoldAlways (true|false) — treat every compaction as a full-fold boundary so early reflections/drops survive the first compaction",
-    "  statusBar (true|false) — footer token gauges (O/P/X) plus worker spinners and completion events",
+    "  statusBar (true|false) — below-editor token gauges (O/P/X) plus worker spinners and completion events",
     "  showWorkerNotifications (true|false) — routine observer/reflector/dropper progress toasts; false leaves warnings, errors and command output visible",
     "  dropperPressureThreshold (0-1, default 0.70) — fraction of observationsPoolMaxTokens where dropper fires without new data (1 disables)",
     "  dropperPoolFullnessThreshold (0-1, default 0.10) — minimum pool fullness before the dropper may run at all; stops it churning a nearly empty pool",
