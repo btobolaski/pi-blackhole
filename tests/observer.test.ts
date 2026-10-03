@@ -1043,8 +1043,7 @@ describe("runObserver", () => {
   }
 
   // A turn cap is a config/input-size limit, not a model defect. Rather than
-  // discarding the observations the model already recorded (and cooling the
-  // model down for hours), the run returns them with the end of the contiguous
+  // discarding the observations the model already recorded, the run returns them with the end of the contiguous
   // cited source prefix so the stage can commit that prefix and
   // resume the remainder.
   it("returns the recorded batch and its partial coverage id when the turn cap ends a run that never closed", async () => {
@@ -1281,7 +1280,7 @@ describe("runObserver", () => {
     }).catch((caught: unknown) => caught);
 
     // Rethrown unchanged: the stage switches on the identity of stale-context
-    // and timeout errors, so wrapping this would send it down the cooldown path.
+    // and timeout errors, so wrapping this would send it down the ordinary failure path.
     expect(error).toBe(failure);
     expect(getDiscardedCount(error)).toBe(1);
   });

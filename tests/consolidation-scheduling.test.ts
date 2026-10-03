@@ -6,7 +6,7 @@
  * Every test drives the real `registerConsolidationTrigger` handlers against a
  * real `Runtime` with the worker agents mocked: a held reflector or dropper is
  * a deferred mock promise, so no network, real agent loop, or real session
- * file is involved. Pending/cooldown writes redirect `getAgentDir` to a
+ * file is involved. Pending writes redirect `getAgentDir` to a
  * per-test scratch directory.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -24,7 +24,6 @@ import type {
 import { Runtime } from "../src/om/runtime.js";
 import { registerConsolidationTrigger, type ConsolidationCtx } from "../src/om/consolidation.js";
 import { readPendingState } from "../src/om/pending.js";
-import { recordCooldown } from "../src/om/cooldown.js";
 import { DEBUG_LOG_RELATIVE_PATH, flushDebugLog } from "../src/om/debug-log.js";
 import { ROOT_SESSIONS_ENV } from "../src/core/subagent-detector.js";
 import { rawMessage, type TestEntry } from "./fixtures/session.js";
@@ -103,7 +102,7 @@ interface SchedulingFixtureOptions {
   observeAfterTokens?: number;
   reflectAfterTokens?: number;
   observeOnShutdown?: boolean;
-  /** Skip the resolveModel stub so the real candidate walk runs (cooldowns). */
+  /** Skip the resolveModel stub so the real candidate walk runs. */
   useRealResolveModel?: boolean;
   /** Session model the trigger context reports (provider-skip tests). */
   sessionModel?: unknown;
@@ -152,8 +151,8 @@ function makeSchedulingFixture(options: SchedulingFixtureOptions = {}): Scheduli
       apiKey: "test",
     });
   } else {
-    runtime.config.observerModel = { provider: "test", id: "hot", cooldownHours: 1 };
-    runtime.config.observerFallbackModels = [{ provider: "test", id: "cool", cooldownHours: 1 }];
+    runtime.config.observerModel = { provider: "test", id: "hot" };
+    runtime.config.observerFallbackModels = [{ provider: "test", id: "cool" }];
     runtime.config.dropperModel = { provider: "test", id: "drop" };
   }
 
@@ -706,7 +705,7 @@ describe("rechecks preserve the existing launch policy", () => {
     expect(agents.runObserver).toHaveBeenCalledTimes(1);
   });
 
-  test("resolves a fallback model for the follow-up when the observer model is in cooldown", async () => {
+  test("resolves the primary model again on the follow-up", async () => {
     const f = makeSchedulingFixture({
       reflectAfterTokens: 1,
       useRealResolveModel: true,
@@ -721,19 +720,13 @@ describe("rechecks preserve the existing launch policy", () => {
 
     f.entries.push(bigSource("final-1"));
     f.fireTurnEnd();
-    // The observer model enters a cooldown window before the recheck runs.
-    recordCooldown(
-      { provider: "test", id: "hot", cooldownHours: 1 },
-      "observer cooldown test",
-      "observer",
-    );
 
     releaseDropper();
 
     await vi.waitFor(() => expect(agents.runObserver).toHaveBeenCalledTimes(2));
     const secondCall = agents.runObserver.mock.calls[1]![0] as ObserverAgentInput;
-    // Ordinary model resolution picked the configured fallback.
-    expect(secondCall.model?.id).toBe("cool");
+    // The next stage invocation can try its primary model again.
+    expect(secondCall.model?.id).toBe("hot");
   });
 });
 

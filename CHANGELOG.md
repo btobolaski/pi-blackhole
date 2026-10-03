@@ -1,5 +1,10 @@
 ## [Unreleased]
 
+### Changed
+
+- Worker failures skip the model only for the current stage. Blackhole no longer reads or writes cooldown files.
+- Worker costs are recorded as native Pi usage entries, including usage returned by failed attempts. Upstream memory diagnostics remain available.
+
 ### Fixed
 
 - Recall never falls back to abandoned branches when the active lineage is empty or unavailable.

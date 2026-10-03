@@ -1,6 +1,6 @@
 /**
  * Stale extension ctx handling — ensure session replacement/reload errors
- * never leak into model cooldowns.
+ * never count as model failures.
  */
 
 import { describe, expect, it } from "vitest";

@@ -40,7 +40,6 @@ import {
 import type { Entry, Observation } from "../om/ledger/types.js";
 import type { Runtime } from "../om/runtime.js";
 import { debugLog } from "../om/debug-log.js";
-import { getCooldownEntry } from "../om/cooldown.js";
 import { effectiveContextWindow } from "../om/model-budget.js";
 import { DEFAULTS, configFileNeedsMigration } from "../core/unified-config.js";
 import { buildRetainedToolOutputProjection } from "../core/tool-output-budget.js";
@@ -449,38 +448,13 @@ export function sessionModelIdentity(model: unknown): string | null {
  * back to Pi sends the summary to Pi's own summarizer, which runs on the
  * ACTIVE SESSION MODEL (pi captures `this.model` before emitting
  * session_before_compact). That is a separate ownership domain from the OM
- * worker chain — `sessionFallback` and OM candidate cooldowns never apply to
- * it. Trace the boundary so the debug log answers "which model is about to
- * summarize", and warn once per cooldown window when the session model sits
- * inside one of OUR persisted windows: the one case where the boundary is
- * actionable (switch via /model, or set compactionEngine "blackhole").
+ * worker chain — `sessionFallback` never applies to it.
  */
 function noteYieldToPiSummarizer(omRuntime: Runtime, ctx: ExtensionContext, reason: string): void {
-  const identity = sessionModelIdentity(ctx.model);
-  const model = ctx.model as { provider?: unknown; id?: unknown } | undefined;
-  const entry =
-    identity && typeof model?.provider === "string" && typeof model?.id === "string"
-      ? getCooldownEntry({ provider: model.provider, id: model.id })
-      : undefined;
   debugLog(
     "before_compact.yields_to_pi_summarizer",
-    {
-      reason,
-      model: identity,
-      cooldownActive: entry !== undefined,
-      cooldownUntil: entry?.until,
-    },
+    { reason, model: sessionModelIdentity(ctx.model) },
     omRuntime.config.debugLog === true,
-  );
-  if (!identity || !entry) return;
-  // One warning per cooldown window (appendFallbackNotified convention): a
-  // fresh window after this one expires can announce again.
-  const noticeKey = `yield-cooldown:${identity}:${entry.until}`;
-  if (omRuntime.yieldCooldownNoticeKey === noticeKey) return;
-  omRuntime.yieldCooldownNoticeKey = noticeKey;
-  ctx.ui?.notify?.(
-    `blackhole: compaction yielded to Pi — Pi's summarizer will use the session model ${identity}, which is in a cooldown window until ${entry.until}. Switch with /model, or set compactionEngine "blackhole" to keep summarization off the session model.`,
-    "warning",
   );
 }
 

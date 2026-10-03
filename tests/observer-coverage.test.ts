@@ -83,7 +83,7 @@ function makeRuntime(observeAfterTokens: number, chunkMaxTokens: number): Runtim
 /** ~300 estimated tokens (sentinel + 1200 chars). */
 const text = (sentinel: string) => `${sentinel} ${"x".repeat(1200)}`;
 
-/** Always-healthy resolver: no candidate config, so failures never cool models. */
+/** Resolver double that always returns the session model. */
 function resolveModelSession() {
   return async () =>
     ({
@@ -347,7 +347,6 @@ describe("observer never covers source entries it was never shown", () => {
     // [s0, s1, s2] and its delivered chunk end (s2) is NOT the partial point.
     const runtime = makeRuntime(700, 1000);
     const advance = vi.spyOn(runtime, "advanceCursor");
-    const recordRetryable = vi.spyOn(runtime, "recordRetryableError");
     runObserverSpy
       .mockResolvedValueOnce({
         observations: [observation("o1", { sourceEntryIds: ["s0"] })],
@@ -367,8 +366,6 @@ describe("observer never covers source entries it was never shown", () => {
       ["observer", "s0", "recorded"],
       ["observer", "s2", "empty"],
     ]);
-    // A turn cap is a config limit, not a model defect: no cooldown is written.
-    expect(recordRetryable).not.toHaveBeenCalled();
   });
 
   test("a turn-cap checkpoint outside the delivered chunk fails closed", async () => {
@@ -379,10 +376,9 @@ describe("observer never covers source entries it was never shown", () => {
     ];
     const runtime = makeRuntime(700, 1000);
     const advance = vi.spyOn(runtime, "advanceCursor");
-    const recordRetryable = vi.spyOn(runtime, "recordRetryableError");
     // A partial id the batch never delivered must never be committed: the
     // batch is discarded and the halved retry below also caps, so the run
-    // aborts with the cursor unmoved — still with no cooldown.
+    // aborts with the cursor unmoved.
     runObserverSpy
       .mockResolvedValueOnce({
         observations: [observation("o1", { sourceEntryIds: ["s0"] })],
@@ -397,7 +393,6 @@ describe("observer never covers source entries it was never shown", () => {
     expect(observedInput(1).allowedSourceEntryIds).toEqual(["s0"]);
     expect(advance).not.toHaveBeenCalled();
     expect(runtime.getCursor("observer")).toBeUndefined();
-    expect(recordRetryable).not.toHaveBeenCalled();
     expect(outcome).toBe("abort");
   });
 
@@ -411,7 +406,6 @@ describe("observer never covers source entries it was never shown", () => {
     // 4 × ~302 ≈ 1208 tokens fits one 2000-token chunk, so the first attempt
     // delivers [s0..s3].
     const runtime = makeRuntime(700, 2000);
-    const recordRetryable = vi.spyOn(runtime, "recordRetryableError");
     runObserverSpy
       .mockRejectedValueOnce(turnCapError())
       .mockResolvedValueOnce({
@@ -428,7 +422,6 @@ describe("observer never covers source entries it was never shown", () => {
     expect(runObserverSpy).toHaveBeenCalledTimes(3);
     expect(observedInput(0).allowedSourceEntryIds).toEqual(["s0", "s1", "s2", "s3"]);
     expect(observedInput(1).allowedSourceEntryIds).toEqual(["s0", "s1"]);
-    expect(recordRetryable).not.toHaveBeenCalled();
     expect(outcome).toBe("continue");
     expect(runtime.getCursor("observer")?.entryId).toBe("s3");
   });
@@ -526,7 +519,6 @@ describe("observer never covers source entries it was never shown", () => {
     const runtime = makeRuntime(700, 2000);
     const pi = { appendEntry: vi.fn() };
     const advance = vi.spyOn(runtime, "advanceCursor");
-    const recordRetryable = vi.spyOn(runtime, "recordRetryableError");
     const tailFact = observation("dddddddddddd", { sourceEntryIds: ["s2", "s3"] });
     runObserverSpy
       .mockResolvedValueOnce({ unanchoredObservations: [tailFact] })
@@ -558,11 +550,9 @@ describe("observer never covers source entries it was never shown", () => {
     // The cursor never moves for kept facts: the first advance is the halved
     // retry's cited prefix, not the tail.
     expect(advance.mock.calls[0]).toEqual(["observer", "s0", "recorded"]);
-    // Same-model halve-and-retry on the head half, with no cooldown and no
-    // in-cycle skip of either kind.
+    // Same-model halve-and-retry on the head half, with no stage-local skip.
     expect(observedInput(0).allowedSourceEntryIds).toEqual(["s0", "s1", "s2", "s3"]);
     expect(observedInput(1).allowedSourceEntryIds).toEqual(["s0", "s1"]);
-    expect(recordRetryable).not.toHaveBeenCalled();
     expect(runtime.failedInCycle.size).toBe(0);
     expect(runtime.turnCapSkippedInCycle.size).toBe(0);
     expect(outcome).toBe("continue");

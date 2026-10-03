@@ -43,7 +43,7 @@ import {
 import {
   captureStreamEventUsage,
   type UsageCaptureState,
-  type WorkerCallUsage,
+  type WorkerUsageCallback,
 } from "../../worker-usage.js";
 
 interface RunObserverArgs {
@@ -100,8 +100,8 @@ interface RunObserverArgs {
    * support.
    */
   cacheRetention?: CacheRetention;
-  /** Provider usage callback for each assistant call in this run. Diagnostics only. */
-  onUsage?: (usage: WorkerCallUsage) => void;
+  /** Report diagnostic counts and native usage for each assistant call. */
+  onUsage?: WorkerUsageCallback;
 }
 
 export { OBSERVATION_TIMESTAMP_PATTERN } from "./tool-schema.js";
@@ -468,14 +468,14 @@ ${conversation}`;
   // session-model break-glass keys on turnCapExhausted — letting the
   // completion check claim it first would misreport a config limit as a
   // retryable provider failure. A provider `error` is carved out: it keeps
-  // its own classification (deterministic cooldown depends on its message),
+  // its own classification (deterministic error handling depends on its message),
   // and error turns never spend budget, so the cap did not cause it. A valid
   // close
   // that recorded something already settled the chunk, so a cap
   // firing after it changes nothing; a cap firing before anything was recorded
   // is still an empty success (the stage advances the cursor as "empty"). The
-  // message names no status code: this is a config limit,
-  // not a provider failure, so it must not cool a session model as deterministic.
+  // message names no status code: the stage handles a turn cap as an input
+  // limit rather than a provider error.
   // Two carve-outs: a concurrent abort keeps the completion check's `aborted`
   // classification, and a `length` terminal carrying a deterministic (4xx)
   // message keeps its provider-error classification — the cap did not cause it.
@@ -488,8 +488,7 @@ ${conversation}`;
     !(failureKind === "length" && agentError != null && isDeterministicError(agentError))
   ) {
     // A turn cap is a config/input-size limit, not a model defect. The model
-    // already recorded observations; discarding them (and cooling the model
-    // down) wedges the observer on the same chunk forever. Return them with
+    // already recorded observations; keep them with
     // the end of the contiguous cited prefix as the partial coverage point:
     // the stage commits that prefix and drains the remainder in-run —
     // coverage never claims past a citation, and the unobserved tail stays

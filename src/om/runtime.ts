@@ -1,26 +1,15 @@
 /**
  * Observational memory runtime — model resolution, consolidation lifecycle,
- * cooldown integration, error tracking.
+ * stage-local failures and error tracking.
  *
  * Upstream: https://github.com/elpapi42/pi-observational-memory (src/runtime.ts)
  * Modified by pi-vcc-om:
  * - resolveModel iterates fallback chain (stage → fallbacks → base → session).
- * - Skips cooled-down models (cooldown.ts).
- * - recordRetryableError persists cooldown on API errors.
+ * - Skips models that already failed in the current stage.
  * - markConsolidationError sets 30s retry gate for failed runs.
  */
 import { type Config, type ConfiguredModel, DEFAULTS, loadConfig } from "./config.js";
 import type { CompactionStats } from "../hooks/before-compact.js";
-import {
-  cooldownDurationMs,
-  isCooldownActive,
-  recordCooldown,
-  expireCooldowns,
-  modelKey,
-  sanitizeCooldownReason,
-  getCooldownEntry,
-} from "./cooldown.js";
-import { classifyCooldownCause, isDeterministicError } from "./retryable-error.js";
 import { readPendingCursors, writePendingCursors } from "./pending.js";
 import type { PendingOMState } from "./pending.js";
 import type { ModelRegistry, SessionShutdownEvent } from "@earendil-works/pi-coding-agent";
@@ -57,7 +46,6 @@ interface ResolvedModelBase {
   apiKey: string;
   headers?: Record<string, string>;
   env?: Record<string, string>;
-  cooldownApplied?: boolean;
 }
 
 export type ResolveResult =
@@ -160,8 +148,12 @@ export interface LaunchCtx {
   ui?: { notify: Notify };
 }
 
-/** Default cooldown interval between failed consolidation runs (ms). */
+/** Minimum interval between failed consolidation runs (ms). */
 const CONSOLIDATION_RETRY_COOLDOWN_MS = 30_000;
+
+function modelKey(model: { provider: string; id: string }): string {
+  return `${model.provider.trim().toLowerCase()}/${model.id.trim().toLowerCase()}`;
+}
 const AVAILABILITY_RECHECK_TIMEOUT_MS = 5_000;
 const AVAILABILITY_RECHECK_REARM_MS = 60_000;
 
@@ -179,12 +171,7 @@ export class Runtime {
   consolidationInFlight = false;
   consolidationPromise: Promise<void> | null = null;
   consolidationPhase: ConsolidationPhase | undefined;
-  /**
-   * Models that failed in the current consolidation stage (in-memory only).
-   * Used when cooldownHours is 0 — avoids disk writes while still letting
-   * the retry loop advance past the failed model within this stage.
-   * Cleared between stages at the pipeline level.
-   */
+  /** Models that failed in the current stage, including the session fallback. */
   failedInCycle: Set<string> = new Set();
   /**
    * Subset of `failedInCycle` skipped for hitting the agent turn cap rather
@@ -197,8 +184,7 @@ export class Runtime {
   /**
    * Models skipped in the current consolidation stage because the sized input
    * does not fit their context window (in-memory only). A too-small window is
-   * not a broken model, so — unlike recordRetryableError — this never writes
-   * a persisted cooldown: the model stays available for smaller inputs and
+   * not a broken model: the model stays available for smaller inputs and
    * for the shrink-to-fit pass. Cleared between stages alongside failedInCycle.
    */
   sizeSkippedInCycle: Set<string> = new Set();
@@ -255,10 +241,6 @@ export class Runtime {
   lastCompactCancelled = false;
   /** Set after the first append-mode fallback warning; one signal per session. */
   appendFallbackNotified = false;
-  /** Issue #207: notice key of the last yield-to-Pi cooldown warning. One toast
-   *  per cooldown window instead of one per compaction attempt; a fresh window
-   *  (new expiry) announces again. */
-  yieldCooldownNoticeKey: string | undefined = undefined;
   /** In‑memory pipeline cursors — authoritative copy for gating decisions. */
   cursors: PipelineCursors = {};
   /** Session ID for which cursors have been loaded/validated.  Undefined until first load. */
@@ -269,7 +251,7 @@ export class Runtime {
    * Per-run notice dedupe/collection: keys whose first occurrence was already
    * emitted this run, and the collapsed summary flushed at agent_end.
    *
-   * Resolve-time problems (removed model, missing auth, active cooldown) repeat
+   * Resolve-time problems (removed model, missing auth) repeat
    * on every candidate walk of every cycle. Emitting each one floods the
    * terminal and scrolls the first hit out of view; suppressing all of them
    * hides the problem. The compromise: the first occurrence of each distinct
@@ -593,7 +575,7 @@ export class Runtime {
     // their own per-run dedupe plus the end-of-run summary, while the gate's
     // single slot belongs to progress toasts. Spending it here would silence
     // the progress that follows (e.g. the observer turn-cap checkpoint) after
-    // a cooldown/skip notice fired first — and emitting is unconditional on
+    // a model-skip notice fired first — and emitting is unconditional on
     // first occurrence, so checking the gate would instead silence the resolve
     // notice after unrelated progress. Repeats return above either way.
     try {
@@ -700,7 +682,6 @@ export class Runtime {
     if (this.configLoaded) return;
     this.config = loadConfig(cwd, warn);
     this.configLoaded = true;
-    expireCooldowns();
   }
 
   /**
@@ -748,10 +729,7 @@ export class Runtime {
    * When disabled, returns { ok: false } instead of using the session model,
    * allowing the stage to be skipped entirely when all configured OM models fail.
    *
-   * Skips models that are currently in a cooldown window.
-   * On retryable error (after the agent runs), the model that failed is cooled down
-   * and the next candidate is tried.  The caller must call `recordRetryableError`
-   * after the API attempt to mark the failed model.
+   * Skips models that failed earlier in the current stage.
    *
    * Returns `ok: true` with the resolved model, or `ok: false` with a reason
    * if all candidates (including session model, if enabled) are exhausted or unavailable.
@@ -766,7 +744,7 @@ export class Runtime {
       signal?.throwIfAborted();
       const key = modelKey(candidate);
 
-      // In-memory skip: model failed earlier in this stage with cooldownHours 0,
+      // In-memory skip: model failed earlier in this stage,
       // or hit the agent turn cap (an input-size limit, not a broken model).
       // The turn-cap skip gets its own key and text so the toast names the
       // cause instead of reusing the generic failed-model wording.
@@ -776,7 +754,7 @@ export class Runtime {
             ctx.hasUI,
             ctx.ui,
             `turncap:${stageName}:${key}`,
-            `Observational memory: ${stageName} skipping ${key} (turn cap — input too large for the turn budget, no cooldown)`,
+            `Observational memory: ${stageName} skipping ${key} (turn cap — input too large for the turn budget)`,
           );
         } else {
           this.emitNotice(
@@ -791,7 +769,7 @@ export class Runtime {
       }
 
       // In-memory skip: the sized input does not fit this model's window. No
-      // persisted cooldown — the model is tried again for smaller inputs.
+      // persistent model failure — the model is tried again for smaller inputs.
       if (this.sizeSkippedInCycle.has(key)) {
         this.emitNotice(
           ctx.hasUI,
@@ -800,31 +778,6 @@ export class Runtime {
           `Observational memory: ${stageName} skipping ${key} (context window too small for this input)`,
         );
         debugLog("model.size_skipped_this_cycle", { stage: stageName, model: key });
-        continue;
-      }
-
-      if (isCooldownActive(candidate)) {
-        // Issue #80: the cooldown reason can be an error body — keep it in
-        // the log file only, never interpolate it into the toast. The key is
-        // per-cooldown-window, so a fresh cooldown after this one expires can
-        // announce again while repeats of the same window stay collapsed.
-        const cooldown = getCooldownEntry(candidate);
-        this.emitNotice(
-          ctx.hasUI,
-          ctx.ui,
-          `cooldown:${stageName}:${key}:${cooldown?.until ?? ""}`,
-          `Observational memory: ${stageName} skipping ${key} (cooldown — details in cooldown log)`,
-        );
-        // Issue #110 follow-up: a cycle skipped by cooldown is otherwise
-        // invisible in the debug log (only the toast shows it). Emit the
-        // persisted reason so log-only readers can compute denominators.
-        debugLog("model.cooldown_skip", {
-          stage: stageName,
-          model: key,
-          ...(cooldown
-            ? { until: cooldown.until, reason: cooldown.reason, cooldownStage: cooldown.stage }
-            : {}),
-        });
         continue;
       }
 
@@ -882,7 +835,7 @@ export class Runtime {
         apiKey: (auth.apiKey as string) ?? "",
         headers: auth.headers as Record<string, string> | undefined,
         env: (auth as any).env as Record<string, string> | undefined,
-        cooldownApplied: false,
+
       };
     }
 
@@ -896,34 +849,7 @@ export class Runtime {
         };
       }
 
-      // Deterministic-error cooldown also applies to the session model: a
-      // deterministically broken main model (e.g. missing provider-required
-      // headers) must not burn all stage attempts every cycle. Candidate
-      // models are skipped via isCooldownActive in the loop above; the session
-      // model has no candidate config, so check its persisted entry directly
-      // (recorded by recordDeterministicError). Transient errors never land
-      // here — only deterministic 4xx-class failures record session cooldowns.
       const sessionIdentity = sessionModel as { provider?: unknown; id?: unknown };
-      if (
-        typeof sessionIdentity.provider === "string" &&
-        typeof sessionIdentity.id === "string" &&
-        isCooldownActive({
-          provider: sessionIdentity.provider,
-          id: sessionIdentity.id,
-          cooldownHours: ctx.stageModel?.cooldownHours,
-        })
-      ) {
-        return {
-          ok: false,
-          reason: `session model ${sessionIdentity.provider}/${sessionIdentity.id} in cooldown (deterministic error, will retry after window)`,
-        };
-      }
-
-      // In-memory per-cycle failures also apply to the session fallback: when
-      // the session model shares provider/id with a candidate that already
-      // failed this cycle (cooldownHours: 0), it IS the same model. Returning
-      // it would re-run an identical stalled model, and findCandidateConfig
-      // would match the configured entry — defeating the stage-level break.
       if (
         typeof sessionIdentity.provider === "string" &&
         typeof sessionIdentity.id === "string" &&
@@ -986,7 +912,7 @@ export class Runtime {
         apiKey: (auth.apiKey as string) ?? "",
         headers: auth.headers as Record<string, string> | undefined,
         env: (auth as any).env as Record<string, string> | undefined,
-        cooldownApplied: false,
+
       };
     }
 
@@ -1071,7 +997,7 @@ export class Runtime {
 
   /**
    * Mark a model as too small for the current sized input for the rest of this
-   * stage run. In-memory only, never a persisted cooldown: the window, not the
+   * stage run. The window, not the
    * model, is at fault, so it stays available for smaller inputs and for the
    * shrink-to-fit pass (which re-offers it via unskipOversizedForCycle).
    * Accepts a candidate config or a resolved model identity; undefined (e.g. an
@@ -1091,101 +1017,12 @@ export class Runtime {
     this.sizeSkippedInCycle.delete(modelKey({ provider: model.provider, id: model.id }));
   }
 
-  /**
-   * Skip a model for the rest of the current consolidation stage without
-   * persisting a cooldown. Used for input-size limits (the agent turn cap)
-   * rather than a broken model: re-offering the identical input now would only
-   * burn the same budget, but a smaller input may fit next cycle, so the model
-   * must not be benched for `cooldownHours`. Pass `"turn_cap"` for a turn-cap
-   * skip so the notice names the cause; any other skip keeps the generic
-   * failed-this-cycle text. Accepts a candidate config or a
-   * resolved model identity; undefined (an unresolvable session model) is a
-   * no-op — the session-model break-glass handles those.
-   */
+  /** Skip a failed or turn-capped model for the rest of the current stage. */
   skipFailedForCycle(model: ConfiguredModel | undefined, reason?: "turn_cap"): void {
     if (!model || typeof model.provider !== "string" || typeof model.id !== "string") return;
     const key = modelKey({ provider: model.provider, id: model.id });
     this.failedInCycle.add(key);
     if (reason === "turn_cap") this.turnCapSkippedInCycle.add(key);
-  }
-
-  /**
-   * Record a failed model attempt for a candidate. The cause picks the policy:
-   * local, request-local and content-refusal failures stay in the current
-   * stage; transient network/overload/5xx failures use the short transient
-   * window; everything else uses `cooldownHours` (unknown included).
-   *
-   * `cooldownHours: 0` and `cooldownMinutesTransient: 0` are in-cycle only.
-   */
-  recordRetryableError(
-    modelConfig: ConfiguredModel | undefined,
-    error: unknown,
-    stage: ConsolidationPhase,
-  ): void {
-    if (!modelConfig) return;
-    // Thinking-only modifiers carry no identity to cool down; the session
-    // model's deterministic errors are handled via recordDeterministicError.
-    if (!hasModelIdentity(modelConfig)) return;
-    const cause = classifyCooldownCause(error);
-    const durationMs = cooldownDurationMs(modelConfig, cause);
-    if (durationMs === undefined) {
-      // In-memory only: skip this model for the rest of this stage.
-      // No disk writes, no persistent cooldown.
-      this.failedInCycle.add(modelKey(modelConfig));
-      return;
-    }
-    const rawReason = error instanceof Error ? error.message : String(error || "unknown error");
-    // Issue #80: strip trailing JSON bodies AND HTML error pages (WAF blocks)
-    // down to a short `HTTP <status>` line, capped at ~200 chars, so the
-    // cooldown log never stores a full page and the skip toast stays short.
-    // recordCooldown re-sanitizes as defense-in-depth.
-    recordCooldown(modelConfig, sanitizeCooldownReason(rawReason), stage, cause);
-  }
-
-  /**
-   * Record a deterministic client error (4xx-class: missing provider-required
-   * headers, bad credentials, unknown model) for the RESOLVED model — including
-   * the session model, which has no candidate config and is therefore invisible
-   * to `recordRetryableError`. The owning stage config controls the fallback's
-   * cooldown duration; `cooldownHours: 0` keeps the failure in-cycle only.
-   * Without a configured cooldown, a deterministically broken session model
-   * retries identically on every consolidation cycle (up to
-   * MAX_STAGE_ATTEMPTS per stage) instead of cooling down and letting the
-   * pipeline settle. Transient errors are excluded: a blip on the user's main
-   * model must not disable OM for an hour (the 30s consolidation retry gate
-   * throttles those).
-   */
-  recordDeterministicError(
-    resolvedModel: unknown,
-    error: unknown,
-    stage: ConsolidationPhase,
-    stageModel?: ConfiguredModel,
-  ): void {
-    const model = resolvedModel as { provider?: unknown; id?: unknown } | null | undefined;
-    if (typeof model?.provider !== "string" || typeof model?.id !== "string") return;
-    const cause = classifyCooldownCause(error);
-    if (cause === "local_execution" || cause === "request_local" || cause === "content_refusal") {
-      this.skipFailedForCycle({ provider: model.provider, id: model.id });
-      return;
-    }
-    if (!isDeterministicError(error)) return;
-    if (stageModel?.cooldownHours === 0) {
-      this.skipFailedForCycle({ provider: model.provider, id: model.id });
-      return;
-    }
-    const rawReason = error instanceof Error ? error.message : String(error || "unknown error");
-    // The stage's cooldown setting also applies when the resolved model is the
-    // session fallback; omit it only when unset to retain the 1h default.
-    recordCooldown(
-      {
-        provider: model.provider,
-        id: model.id,
-        cooldownHours: stageModel?.cooldownHours,
-      },
-      sanitizeCooldownReason(rawReason),
-      stage,
-      "provider_configuration",
-    );
   }
 
   /**

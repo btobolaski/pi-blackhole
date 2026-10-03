@@ -32,7 +32,7 @@ import {
 import {
   captureStreamEventUsage,
   type UsageCaptureState,
-  type WorkerCallUsage,
+  type WorkerUsageCallback,
 } from "../../worker-usage.js";
 import { AGENT_LOOP_MAX_TOKENS, boundedMaxTokens } from "../../model-budget.js";
 import { reflectionToSummaryLine, type Observation, type Reflection } from "../../ledger/index.js";
@@ -115,8 +115,8 @@ interface RunDropperArgs {
    * support.
    */
   cacheRetention?: CacheRetention;
-  /** Provider usage callback for each assistant call in this run. Diagnostics only. */
-  onUsage?: (usage: WorkerCallUsage) => void;
+  /** Report diagnostic counts and native usage for each assistant call. */
+  onUsage?: WorkerUsageCallback;
 }
 
 export {
@@ -408,8 +408,7 @@ export async function runDropper(args: RunDropperArgs): Promise<string[] | undef
   }
 
   // The cap ended the run mid-evaluation for the same reason. The message names
-  // no status code: this is a config limit rather than a provider failure, so it
-  // must not cool a session model as deterministic. This check runs BEFORE the
+  // no status code: the stage treats this cap as an input limit. This check runs before the
   // completion check below: a length cut can land on the same turn the cap
   // fires (turn-cap.ts only exempts error/aborted turns), and the stage's
   // session-model break-glass keys on turnCapExhausted. A provider `error` is

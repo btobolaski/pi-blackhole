@@ -248,8 +248,7 @@ describe("runReflector failure guard", () => {
       maxTurns: 1,
     }).catch((caught: unknown) => caught);
 
-    // `agentMaxTurns` is a config limit, so it must neither cool the model as
-    // deterministic nor look retryable to the cooldown classifier.
+    // A turn cap is a local limit, not a deterministic or retryable provider error.
     expect(error).toBeInstanceOf(WorkerStreamError);
     expect(isDeterministicError(error)).toBe(false);
     expect(isRetryableError(error)).toBe(false);

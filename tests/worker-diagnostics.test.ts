@@ -9,6 +9,8 @@
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+import type { AssistantMessage, Usage } from "@earendil-works/pi-ai";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const testDir = join(tmpdir(), `pi-blackhole-worker-diagnostics-${process.pid}-${Date.now()}`);
@@ -60,7 +62,8 @@ import {
   type WorkerUsage,
 } from "../src/om/ledger/index.js";
 import { Runtime } from "../src/om/runtime.js";
-import type { WorkerCallUsage } from "../src/om/worker-usage.js";
+import type { WorkerCallUsage, WorkerUsageCallback } from "../src/om/worker-usage.js";
+import { createExtensionApiDouble } from "./fixtures/pi-extension-api.js";
 import {
   observation,
   observationsRecordedEntry,
@@ -88,6 +91,29 @@ const callUsage: WorkerCallUsage = {
   durationMs: 987_654_321,
   failed: false,
 };
+
+const chargedUsage: Usage = {
+  input: 11,
+  output: 7,
+  cacheRead: 3,
+  cacheWrite: 2,
+  totalTokens: 23,
+  cost: { input: 0.01, output: 0.02, cacheRead: 0, cacheWrite: 0, total: 0.03, totalFromProvider: true },
+};
+
+function billedMessage(model: string, stopReason: "stop" | "error"): AssistantMessage {
+  return {
+    role: "assistant",
+    content: [],
+    api: "openai-completions",
+    provider: "openrouter",
+    model,
+    responseModel: model + "-routed",
+    usage: chargedUsage,
+    stopReason,
+    timestamp: 1,
+  };
+}
 
 function resolvedModel(provider = "diag-provider", id = "diag-model"): any {
   return {
@@ -236,6 +262,149 @@ describe("ledger entry diagnostics", () => {
   });
 });
 
+describe("native Pi worker usage", () => {
+  function setup(stage: "observer" | "reflector" | "dropper") {
+    const runtime = makeRuntime();
+    runtime.startSession("test-session");
+    const generation = runtime.captureGeneration("test-session");
+    const entries: TestEntry[] = [rawMessage("raw-1", "x".repeat(2000))];
+    if (stage !== "observer") {
+      const prior = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"], relevance: "low" });
+      entries.push(
+        observationsRecordedEntry("marker-1", { observations: [prior], coversUpToId: "raw-1" }),
+      );
+    }
+    const ctx = ctxWith(entries);
+    const appendUsage = vi.fn();
+    const pi = createExtensionApiDouble();
+    const appendEntry = vi.fn();
+    pi.appendUsage = appendUsage;
+    pi.appendEntry = appendEntry;
+    let attempt = 0;
+    const resolve = async () => resolvedModel("openrouter", attempt++ === 0 ? "failed" : "success");
+    const stages = {
+      observer: {
+        worker: runObserverSpy,
+        result: { observations: [], emptyReason: { kind: "no_new_content" } },
+        run: () => runObserverStage(pi, runtime, ctx, generation, resolve),
+      },
+      reflector: {
+        worker: runReflectorSpy,
+        result: { reflections: [reflection("bbbbbbbbbbbb", ["aaaaaaaaaaaa"])] },
+        run: () => runReflectorStage(pi, runtime, ctx, generation, resolve),
+      },
+      dropper: {
+        worker: runDropperSpy,
+        result: ["aaaaaaaaaaaa"],
+        run: () => runDropperStage(pi, runtime, ctx, generation, resolve, [], undefined),
+      },
+    };
+    return { runtime, pi, appendEntry, appendUsage, ...stages[stage] };
+  }
+
+  it.each(["observer", "reflector", "dropper"] as const)(
+    "records billed attempts and successful retries from the %s",
+    async (stage) => {
+      const h = setup(stage);
+      h.worker
+        .mockImplementationOnce(async ({ onUsage }: { onUsage: WorkerUsageCallback }) => {
+          onUsage({ ...callUsage, failed: true }, billedMessage("failed", "error"));
+          throw new Error("HTTP 503 Service Unavailable");
+        })
+        .mockImplementationOnce(async ({ onUsage }: { onUsage: WorkerUsageCallback }) => {
+          onUsage(callUsage, billedMessage("success", "stop"));
+          return h.result;
+        });
+
+      await h.run();
+
+      expect(h.appendUsage.mock.calls).toEqual(
+        ["failed-routed", "success-routed"].map((model) => [
+          { kind: `blackhole-${stage}`, provider: "openrouter", model, usage: chargedUsage },
+        ]),
+      );
+    },
+  );
+
+  it("records the requested model when no response model is reported", async () => {
+    const h = setup("observer");
+    h.worker.mockImplementationOnce(async ({ onUsage }: { onUsage: WorkerUsageCallback }) => {
+      onUsage(callUsage, { ...billedMessage("requested", "stop"), responseModel: undefined });
+      return h.result;
+    });
+
+    await h.run();
+
+    expect(h.appendUsage).toHaveBeenCalledExactlyOnceWith({
+      kind: "blackhole-observer",
+      provider: "openrouter",
+      model: "requested",
+      usage: chargedUsage,
+    });
+  });
+
+  it.each(["throws", "is absent"] as const)(
+    "keeps the observation when appendUsage %s",
+    async (outcome) => {
+      const h = setup("observer");
+      if (outcome === "throws") {
+        h.appendUsage.mockImplementation(() => {
+          throw new Error("usage write failed");
+        });
+      } else {
+        Reflect.deleteProperty(h.pi, "appendUsage");
+      }
+      h.worker.mockImplementationOnce(async ({ onUsage }: { onUsage: WorkerUsageCallback }) => {
+        onUsage(callUsage, billedMessage("worker", "stop"));
+        return {
+          observations: [observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"] })],
+          coverageComplete: true,
+        };
+      });
+
+      await withDebugLogContext({ enabled: true }, h.run);
+      flushDebugLog();
+
+      expect({
+        records: h.appendEntry.mock.calls.filter(([kind]) => kind === OM_OBSERVATIONS_RECORDED)
+          .length,
+        usageFailures: debugEvents().filter(({ event }) => event === "worker.usage_append_failed")
+          .length,
+      }).toEqual({ records: 1, usageFailures: outcome === "throws" ? 1 : 0 });
+    },
+  );
+
+  it("does not record usage after the originating session changes", async () => {
+    const h = setup("observer");
+    h.worker.mockImplementationOnce(async ({ onUsage }: { onUsage: WorkerUsageCallback }) => {
+      h.runtime.startSession("next-session");
+      onUsage(callUsage, billedMessage("late", "stop"));
+      return h.result;
+    });
+
+    await h.run();
+
+    expect(h.worker).toHaveBeenCalledOnce();
+    expect(h.appendUsage).not.toHaveBeenCalled();
+  });
+
+  it("does not send incomplete usage to Pi", async () => {
+    const h = setup("observer");
+    h.worker.mockImplementationOnce(async ({ onUsage }: { onUsage: WorkerUsageCallback }) => {
+      const message = { ...billedMessage("no-cost", "stop"), usage: { ...chargedUsage } };
+      // A custom provider can emit an incomplete runtime payload.
+      Reflect.deleteProperty(message.usage, "cost");
+      onUsage(callUsage, message);
+      return h.result;
+    });
+
+    await h.run();
+
+    expect(h.worker).toHaveBeenCalledOnce();
+    expect(h.appendUsage).not.toHaveBeenCalled();
+  });
+});
+
 describe("stage entry attribution", () => {
   it("attaches the producing model, thinking and usage to an observation entry", async () => {
     runObserverSpy.mockImplementation(async (args: any) => {
@@ -310,10 +479,10 @@ describe("stage entry attribution", () => {
     runObserverSpy.mockImplementation(async (args: any) => {
       run += 1;
       if (run === 1) {
-        args.onUsage?.(failedUsage);
+        args.onUsage?.(failedUsage, billedMessage("failed-model", "error"));
         throw new Error("transient provider failure");
       }
-      args.onUsage?.(callUsage);
+      args.onUsage?.(callUsage, billedMessage("fallback-model", "stop"));
       return {
         observations: [observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"] })],
       };
@@ -322,6 +491,10 @@ describe("stage entry attribution", () => {
     const runtime = makeRuntime();
     const generation = runtime.captureGeneration("test-session");
     const appendEntry = vi.fn();
+    const appendUsage = vi.fn();
+    const pi = createExtensionApiDouble();
+    pi.appendUsage = appendUsage;
+    pi.appendEntry = appendEntry;
     let resolution = 0;
     const resolve = async () => {
       resolution += 1;
@@ -329,8 +502,13 @@ describe("stage entry attribution", () => {
     };
 
     await withDebugLogContext({ enabled: true }, () =>
-      runObserverStage({ appendEntry } as any, runtime, ctxWith(entries), generation, resolve),
+      runObserverStage(pi, runtime, ctxWith(entries), generation, resolve),
     );
+
+    expect(appendUsage.mock.calls).toEqual([
+      [{ kind: "blackhole-observer", provider: "openrouter", model: "failed-model-routed", usage: chargedUsage }],
+      [{ kind: "blackhole-observer", provider: "openrouter", model: "fallback-model-routed", usage: chargedUsage }],
+    ]);
 
     const appended = appendEntry.mock.calls[0];
     if (!appended) throw new Error("observer did not append an entry");

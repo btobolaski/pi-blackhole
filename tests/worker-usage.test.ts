@@ -3,7 +3,7 @@
  * messages in each worker stream and aggregated per stage invocation. The
  * tracker feeds entry-level metadata only; it must never enter a worker prompt.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { runDropper } from "../src/om/agents/dropper/agent.js";
 import { runObserver } from "../src/om/agents/observer/agent.js";
@@ -12,6 +12,7 @@ import {
   assistantMessageUsage,
   WorkerUsageTracker,
   type WorkerCallUsage,
+  type WorkerUsageCallback,
 } from "../src/om/worker-usage.js";
 import { observation } from "./fixtures/session.js";
 
@@ -74,7 +75,7 @@ const dropperArgs = {
 async function runWithUsage(
   agent: "observer" | "reflector" | "dropper",
   loop: any,
-  onUsage: (usage: WorkerCallUsage) => void,
+  onUsage: WorkerUsageCallback,
 ): Promise<void> {
   if (agent === "observer") {
     await runObserver({ ...observerArgs, agentLoop: loop, onUsage });
@@ -216,7 +217,7 @@ describe("worker onUsage wiring", () => {
   it.each(["observer", "reflector", "dropper"] as const)(
     "%s does not double-count a turn_end message repeated in agent_end",
     async (agent) => {
-      const seen: WorkerCallUsage[] = [];
+      const onUsage = vi.fn<WorkerUsageCallback>();
       const message = assistantMessage();
       await runWithUsage(
         agent,
@@ -224,10 +225,10 @@ describe("worker onUsage wiring", () => {
           { type: "turn_end", message },
           { type: "agent_end", messages: [message] },
         ]),
-        (usage) => seen.push(usage),
+        onUsage,
       );
 
-      expect(seen).toHaveLength(1);
+      expect(onUsage.mock.calls).toEqual([[expect.objectContaining({ input: 10 }), message]]);
     },
   );
 });

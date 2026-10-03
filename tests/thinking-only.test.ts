@@ -347,32 +347,3 @@ describe("thinking-only stageThinkingLevel precedence", () => {
   });
 });
 
-describe("cooldown helpers require model identity", () => {
-  it("direct cooldown helpers ignore partial model configs", async () => {
-    const { isCooldownActive, recordCooldown, getCooldownEntry } =
-      await import("../src/om/cooldown.js");
-    const partial = { thinking: "low" } as { provider?: string; id?: string; thinking: "low" };
-    expect(isCooldownActive(partial as never)).toBe(false);
-    expect(getCooldownEntry(partial as never)).toBeUndefined();
-    // Must not throw and must not create a cooldown file entry.
-    recordCooldown(partial as never, "429 Too Many Requests", "observer");
-    expect(isCooldownActive(partial as never)).toBe(false);
-  });
-
-  it("recordRetryableError ignores partial configs", async () => {
-    const { Runtime } = await import("../src/om/runtime.js");
-    const runtime = new Runtime();
-    try {
-      expect(() =>
-        runtime.recordRetryableError(
-          { thinking: "low" } as never,
-          new Error("429 Too Many Requests"),
-          "observer",
-        ),
-      ).not.toThrow();
-      expect(runtime.failedInCycle.size).toBe(0);
-    } finally {
-      runtime.dispose();
-    }
-  });
-});

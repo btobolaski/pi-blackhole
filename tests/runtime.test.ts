@@ -1,9 +1,9 @@
 /**
- * Runtime model resolution tests — fallback chain + cooldown.
+ * Runtime model resolution tests — fallback chain and stage-local failures.
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { mkdirSync, writeFileSync, rmSync, existsSync, readFileSync } from "node:fs";
+import { mkdirSync, writeFileSync, rmSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { assertSafeTestAgentDir } from "./agent-dir-guard.js";
@@ -27,37 +27,6 @@ function writeConfig(data: unknown, filename = "pi-blackhole/pi-blackhole-config
   const path = join(testDir, filename);
   writeFileSync(path, JSON.stringify(data, null, 2));
   return path;
-}
-
-function cooldownFile() {
-  return join(testDir, "pi-blackhole", "pi-blackhole-cooldown.json");
-}
-
-function readCooldownFile(): Record<string, unknown> {
-  const p = cooldownFile();
-  if (!existsSync(p)) return {};
-  return JSON.parse(readFileSync(p, "utf-8"));
-}
-
-type CooldownRecord = {
-  until: string;
-  reason: string;
-  stage: string;
-  cause?: string;
-};
-
-function cooldownRecords(): Record<string, CooldownRecord> {
-  return readCooldownFile() as Record<string, CooldownRecord>;
-}
-
-function withFakeNow<T>(fn: () => T): T {
-  vi.useFakeTimers({ toFake: ["Date"] });
-  vi.setSystemTime(new Date("2026-11-21T00:00:00.000Z"));
-  try {
-    return fn();
-  } finally {
-    vi.useRealTimers();
-  }
 }
 
 function makeModel(id: string, provider = "openrouter", overrides: Record<string, unknown> = {}) {
@@ -235,21 +204,10 @@ describe("Runtime.resolveModel — fallback chain", () => {
     writeConfig({
       observerModel: {
         provider: "github-copilot",
-        id: "cooled-model",
-        cooldownHours: 24,
+        id: "failed-model",
       },
       sessionFallback: true,
     });
-    const { recordCooldown } = await import("../src/om/cooldown.js");
-    recordCooldown(
-      {
-        provider: "github-copilot",
-        id: "cooled-model",
-        cooldownHours: 24,
-      },
-      "test cooldown",
-      "observer",
-    );
     const sessionModel = makeModel("session-model", "github-copilot", {
       baseUrl: "https://api.individual.githubcopilot.com",
     });
@@ -266,7 +224,7 @@ describe("Runtime.resolveModel — fallback chain", () => {
       hasUI: false,
       stageModel: {
         provider: "github-copilot",
-        id: "cooled-model",
+        id: "failed-model",
       },
     });
 
@@ -379,29 +337,22 @@ describe("Runtime.resolveModel — fallback chain", () => {
     }
   });
 
-  it("skips primary model when in cooldown, uses fallback", async () => {
+  it("skips a failed primary and uses its fallback", async () => {
     writeConfig({
       observerModel: {
         provider: "openrouter",
         id: "primary-model:free",
-        cooldownHours: 24,
       },
       observerFallbackModels: [
-        { provider: "openrouter", id: "fallback-model:free", cooldownHours: 2 },
+        { provider: "openrouter", id: "fallback-model:free" },
       ],
     });
-
-    // Pre-populate cooldown for primary model
-    const { recordCooldown } = await import("../src/om/cooldown.js");
-    recordCooldown(
-      { provider: "openrouter", id: "primary-model:free", cooldownHours: 24 },
-      "429 test",
-      "observer",
-    );
 
     const { Runtime } = await import("../src/om/runtime.js");
     const runtime = new Runtime();
     runtime.ensureConfig(testDir);
+
+    runtime.skipFailedForCycle({ provider: "openrouter", id: "primary-model:free" });
 
     const registry = makeRegistry([
       makeModel("primary-model:free", "openrouter"),
@@ -422,24 +373,22 @@ describe("Runtime.resolveModel — fallback chain", () => {
     }
   });
 
-  it("falls through to config.model when all stage models cooled down", async () => {
+  it("falls through to config.model when all stage models failed", async () => {
     writeConfig({
       observerModel: {
         provider: "openrouter",
         id: "primary:free",
-        cooldownHours: 24,
       },
-      observerFallbackModels: [{ provider: "openrouter", id: "fallback:free", cooldownHours: 24 }],
-      model: { provider: "openrouter", id: "base:free", cooldownHours: 1 },
+      observerFallbackModels: [{ provider: "openrouter", id: "fallback:free" }],
+      model: { provider: "openrouter", id: "base:free" },
     });
-
-    const { recordCooldown } = await import("../src/om/cooldown.js");
-    recordCooldown({ provider: "openrouter", id: "primary:free" }, "429", "observer");
-    recordCooldown({ provider: "openrouter", id: "fallback:free" }, "429", "observer");
 
     const { Runtime } = await import("../src/om/runtime.js");
     const runtime = new Runtime();
     runtime.ensureConfig(testDir);
+
+    runtime.skipFailedForCycle({ provider: "openrouter", id: "primary:free" });
+    runtime.skipFailedForCycle({ provider: "openrouter", id: "fallback:free" });
 
     const registry = makeRegistry([
       makeModel("primary:free", "openrouter"),
@@ -467,12 +416,11 @@ describe("Runtime.resolveModel — fallback chain", () => {
       sessionFallback: true,
     });
 
-    const { recordCooldown } = await import("../src/om/cooldown.js");
-    recordCooldown({ provider: "openrouter", id: "primary:free" }, "429", "observer");
-
     const { Runtime } = await import("../src/om/runtime.js");
     const runtime = new Runtime();
     runtime.ensureConfig(testDir);
+
+    runtime.skipFailedForCycle({ provider: "openrouter", id: "primary:free" });
 
     const registry = makeRegistry([
       makeModel("primary:free", "openrouter"),
@@ -498,12 +446,11 @@ describe("Runtime.resolveModel — fallback chain", () => {
       sessionFallback: false,
     });
 
-    const { recordCooldown } = await import("../src/om/cooldown.js");
-    recordCooldown({ provider: "openrouter", id: "primary:free" }, "429", "observer");
-
     const { Runtime } = await import("../src/om/runtime.js");
     const runtime = new Runtime();
     runtime.ensureConfig(testDir);
+
+    runtime.skipFailedForCycle({ provider: "openrouter", id: "primary:free" });
 
     const registry = makeRegistry([makeModel("primary:free", "openrouter")]);
 
@@ -521,14 +468,13 @@ describe("Runtime.resolveModel — fallback chain", () => {
     }
   });
 
-  it("skips model in failedInCycle (cooldown 0, failed this cycle), uses fallback", async () => {
+  it("skips the model that failed earlier in this stage", async () => {
     writeConfig({
       observerModel: {
         provider: "openrouter",
         id: "primary:free",
-        cooldownHours: 0,
       },
-      observerFallbackModels: [{ provider: "openrouter", id: "fallback:free", cooldownHours: 6 }],
+      observerFallbackModels: [{ provider: "openrouter", id: "fallback:free" }],
     });
 
     const { Runtime } = await import("../src/om/runtime.js");
@@ -536,11 +482,7 @@ describe("Runtime.resolveModel — fallback chain", () => {
     runtime.ensureConfig(testDir);
 
     // Simulate: primary model failed this cycle → tracked in-memory
-    runtime.recordRetryableError(
-      { provider: "openrouter", id: "primary:free", cooldownHours: 0 },
-      new Error("connection error"),
-      "observer",
-    );
+    runtime.skipFailedForCycle({ provider: "openrouter", id: "primary:free" });
 
     const registry = makeRegistry([
       makeModel("primary:free", "openrouter"),
@@ -552,56 +494,13 @@ describe("Runtime.resolveModel — fallback chain", () => {
       modelRegistry: registry,
       hasUI: false,
       stageModel: { provider: "openrouter", id: "primary:free" },
-      stageFallbacks: [{ provider: "openrouter", id: "fallback:free", cooldownHours: 6 }],
+      stageFallbacks: [{ provider: "openrouter", id: "fallback:free" }],
     });
 
     expect(result.ok).toBe(true);
     if (result.ok) {
       // Should skip primary (in failedInCycle) and use fallback
       expect(result.model.id).toBe("fallback:free");
-    }
-    // No cooldown was written to disk for the primary model
-    const data = readCooldownFile();
-    expect(data["openrouter/primary:free"]).toBeUndefined();
-  });
-
-  it("clears failedInCycle between stages so model retried fresh", async () => {
-    writeConfig({
-      observerModel: {
-        provider: "openrouter",
-        id: "primary:free",
-        cooldownHours: 0,
-      },
-    });
-
-    const { Runtime } = await import("../src/om/runtime.js");
-    const runtime = new Runtime();
-    runtime.ensureConfig(testDir);
-
-    // Simulate failure in observer stage
-    runtime.recordRetryableError(
-      { provider: "openrouter", id: "primary:free", cooldownHours: 0 },
-      new Error("observer error"),
-      "observer",
-    );
-    expect(runtime.failedInCycle.has("openrouter/primary:free")).toBe(true);
-
-    // Clear as pipeline does between stages
-    runtime.failedInCycle.clear();
-
-    const registry = makeRegistry([makeModel("primary:free", "openrouter")]);
-
-    // After clear, primary should be available again
-    const result = await runtime.resolveModel({
-      model: undefined,
-      modelRegistry: registry,
-      hasUI: false,
-      stageModel: { provider: "openrouter", id: "primary:free" },
-    });
-
-    expect(result.ok).toBe(true);
-    if (result.ok) {
-      expect(result.model.id).toBe("primary:free");
     }
   });
 });
@@ -746,91 +645,6 @@ describe("Consolidation trigger — guards with new config keys", () => {
   });
 });
 
-describe("Runtime — cooldown persistence", () => {
-  it("recordCooldown writes to disk", async () => {
-    const { recordCooldown } = await import("../src/om/cooldown.js");
-    recordCooldown(
-      { provider: "openrouter", id: "test-model:free", cooldownHours: 5 },
-      "429 Too Many Requests",
-      "observer",
-    );
-    const data = readCooldownFile();
-    const key = "openrouter/test-model:free";
-    expect(data[key]).toBeDefined();
-    expect((data[key] as any).reason).toBe("429 Too Many Requests");
-    expect((data[key] as any).stage).toBe("observer");
-  });
-
-  it("isCooldownActive returns true for active cooldown", async () => {
-    const { recordCooldown, isCooldownActive } = await import("../src/om/cooldown.js");
-    recordCooldown(
-      { provider: "openrouter", id: "cool-model:free", cooldownHours: 24 },
-      "429",
-      "observer",
-    );
-    expect(isCooldownActive({ provider: "openrouter", id: "cool-model:free" })).toBe(true);
-  });
-
-  it("isCooldownActive returns false when no cooldown entry", async () => {
-    const { isCooldownActive } = await import("../src/om/cooldown.js");
-    expect(isCooldownActive({ provider: "openrouter", id: "never-cooled:free" })).toBe(false);
-  });
-
-  it("expireCooldowns removes expired entries", async () => {
-    const { recordCooldown, expireCooldowns, isCooldownActive } =
-      await import("../src/om/cooldown.js");
-    // Record cooldown with 0 hours → expires immediately
-    recordCooldown(
-      { provider: "openrouter", id: "expiring:free", cooldownHours: 0 },
-      "429",
-      "observer",
-    );
-    // Wait a tick
-    await new Promise((r) => setTimeout(r, 10));
-    expireCooldowns();
-    // Should be expired now
-    expect(isCooldownActive({ provider: "openrouter", id: "expiring:free" })).toBe(false);
-  });
-
-  it("recordCooldown with cooldownHours: 0 writes nothing to disk", async () => {
-    const { recordCooldown } = await import("../src/om/cooldown.js");
-    recordCooldown(
-      { provider: "openrouter", id: "noop-model:free", cooldownHours: 0 },
-      "any error",
-      "observer",
-    );
-    const data = readCooldownFile();
-    expect(data["openrouter/noop-model:free"]).toBeUndefined();
-    expect(Object.keys(data)).toHaveLength(0);
-  });
-
-  it("isCooldownActive with cooldownHours: 0 returns false without disk read", async () => {
-    const { isCooldownActive } = await import("../src/om/cooldown.js");
-    // No cooldown file exists yet
-    expect(
-      isCooldownActive({
-        provider: "openrouter",
-        id: "disabled:free",
-        cooldownHours: 0,
-      }),
-    ).toBe(false);
-    // Even with a stale cooldown file, cooldownHours: 0 short-circuits
-    const { recordCooldown } = await import("../src/om/cooldown.js");
-    recordCooldown(
-      { provider: "openrouter", id: "other:free", cooldownHours: 5 },
-      "error",
-      "observer",
-    );
-    expect(
-      isCooldownActive({
-        provider: "openrouter",
-        id: "disabled:free",
-        cooldownHours: 0,
-      }),
-    ).toBe(false);
-  });
-});
-
 describe("Runtime — retry gating", () => {
   it("isConsolidationRetryGated returns false initially", async () => {
     const { Runtime } = await import("../src/om/runtime.js");
@@ -862,7 +676,6 @@ describe("Runtime.resolveModel — resolution provenance", () => {
     const stageModel = {
       provider: "openrouter",
       id: "obs-primary:free",
-      cooldownHours: 0,
     };
 
     const result = await runtime.resolveModel({
@@ -926,271 +739,12 @@ describe("Runtime.resolveModel — resolution provenance", () => {
   });
 });
 
-describe("Runtime — recordRetryableError", () => {
-  it("persists cooldown for a candidate model", async () => {
-    const { Runtime } = await import("../src/om/runtime.js");
-    const runtime = new Runtime();
-    runtime.ensureConfig(testDir);
-
-    runtime.recordRetryableError(
-      { provider: "openrouter", id: "to-cool:free", cooldownHours: 5 },
-      new Error("429 Too Many Requests"),
-      "observer",
-    );
-    const data = readCooldownFile();
-    expect(data["openrouter/to-cool:free"]).toBeDefined();
-  });
-
-  it("skips cooldown record when modelConfig is undefined (session model)", async () => {
-    const { Runtime } = await import("../src/om/runtime.js");
-    const runtime = new Runtime();
-    runtime.ensureConfig(testDir);
-
-    // Should not throw or write
-    runtime.recordRetryableError(undefined, new Error("429"), "observer");
-    expect(readCooldownFile()).toEqual({});
-  });
-
-  it("cooldownHours: 0 tracks in failedInCycle, does not write to disk", async () => {
-    const { Runtime } = await import("../src/om/runtime.js");
-    const runtime = new Runtime();
-    runtime.ensureConfig(testDir);
-
-    runtime.recordRetryableError(
-      { provider: "openrouter", id: "no-persist:free", cooldownHours: 0 },
-      new Error("connection refused"),
-      "observer",
-    );
-
-    // No disk write
-    const data = readCooldownFile();
-    expect(data["openrouter/no-persist:free"]).toBeUndefined();
-
-    // But tracked in-memory
-    expect(runtime.failedInCycle.has("openrouter/no-persist:free")).toBe(true);
-  });
-
-  it("cooldownHours > 0 persists to disk and does NOT add to failedInCycle", async () => {
-    const { Runtime } = await import("../src/om/runtime.js");
-    const runtime = new Runtime();
-    runtime.ensureConfig(testDir);
-
-    runtime.recordRetryableError(
-      { provider: "openrouter", id: "persist:free", cooldownHours: 6 },
-      new Error("rate limited"),
-      "observer",
-    );
-
-    // Disk write happened
-    const data = readCooldownFile();
-    expect(data["openrouter/persist:free"]).toBeDefined();
-
-    // NOT in in-memory set
-    expect(runtime.failedInCycle.has("openrouter/persist:free")).toBe(false);
-  });
-});
-
-describe("Runtime — per-cause cooldown policy", () => {
-  it("persists transient failures for five minutes by default", async () => {
-    const { Runtime } = await import("../src/om/runtime.js");
-    const runtime = new Runtime();
-    runtime.ensureConfig(testDir);
-
-    withFakeNow(() =>
-      runtime.recordRetryableError(
-        { provider: "openrouter", id: "transient:free" },
-        new Error("Observer API error: WebSocket error"),
-        "observer",
-      ),
-    );
-
-    expect(cooldownRecords()["openrouter/transient:free"]).toEqual({
-      until: "2026-11-21T00:05:00.000Z",
-      reason: "Observer API error: WebSocket error",
-      stage: "observer",
-      cause: "provider_transient",
-    });
-    expect(runtime.failedInCycle.has("openrouter/transient:free")).toBe(false);
-  });
-
-  it("honors a per-model transient duration", async () => {
-    const { Runtime } = await import("../src/om/runtime.js");
-    const runtime = new Runtime();
-    runtime.ensureConfig(testDir);
-
-    withFakeNow(() =>
-      runtime.recordRetryableError(
-        { provider: "openrouter", id: "slow-transient:free", cooldownMinutesTransient: 12 },
-        new Error("HTTP 503 Service Unavailable"),
-        "observer",
-      ),
-    );
-
-    expect(cooldownRecords()["openrouter/slow-transient:free"]?.until).toBe(
-      "2026-11-21T00:12:00.000Z",
-    );
-  });
-
-  it("keeps transient duration 0 in failedInCycle without a disk write", async () => {
-    const { Runtime } = await import("../src/om/runtime.js");
-    const runtime = new Runtime();
-    runtime.ensureConfig(testDir);
-
-    runtime.recordRetryableError(
-      { provider: "openrouter", id: "cycle-only:free", cooldownMinutesTransient: 0 },
-      new Error("HTTP 503 Service Unavailable"),
-      "observer",
-    );
-
-    expect(readCooldownFile()).toEqual({});
-    expect(runtime.failedInCycle.has("openrouter/cycle-only:free")).toBe(true);
-  });
-
-  it("keeps content refusals in failedInCycle without a disk write", async () => {
-    const { Runtime } = await import("../src/om/runtime.js");
-    const runtime = new Runtime();
-    runtime.ensureConfig(testDir);
-
-    runtime.recordRetryableError(
-      { provider: "anthropic", id: "sonnet" },
-      new Error("Observer API error: 400 Bad Request: request violates our usage policy"),
-      "observer",
-    );
-
-    expect(readCooldownFile()).toEqual({});
-    expect(runtime.failedInCycle.has("anthropic/sonnet")).toBe(true);
-  });
-
-  it("keeps rate-limit, configuration and unknown failures on cooldownHours", async () => {
-    const { Runtime } = await import("../src/om/runtime.js");
-    const runtime = new Runtime();
-    runtime.ensureConfig(testDir);
-
-    const cases = [
-      ["rate-limit:free", new Error("429 Too Many Requests"), "provider_rate_limit"],
-      ["config:free", new Error("HTTP 401 Unauthorized"), "provider_configuration"],
-      ["unknown:free", new Error("all good"), "unknown"],
-    ] as const;
-    withFakeNow(() => {
-      for (const [id, error] of cases) {
-        runtime.recordRetryableError(
-          { provider: "openrouter", id, cooldownHours: 2 },
-          error,
-          "observer",
-        );
-      }
-    });
-
-    for (const [id, , cause] of cases) {
-      expect(cooldownRecords()[`openrouter/${id}`]).toMatchObject({
-        until: "2026-11-21T02:00:00.000Z",
-        cause,
-      });
-    }
-  });
-
-  it("does not shorten an existing longer cooldown", async () => {
-    const { Runtime } = await import("../src/om/runtime.js");
-    const runtime = new Runtime();
-    runtime.ensureConfig(testDir);
-
-    withFakeNow(() => {
-      runtime.recordRetryableError(
-        { provider: "openrouter", id: "mixed:free", cooldownHours: 2 },
-        new Error("429 Too Many Requests"),
-        "observer",
-      );
-      runtime.recordRetryableError(
-        { provider: "openrouter", id: "mixed:free" },
-        new Error("HTTP 503 Service Unavailable"),
-        "observer",
-      );
-    });
-
-    expect(cooldownRecords()["openrouter/mixed:free"]).toMatchObject({
-      until: "2026-11-21T02:00:00.000Z",
-      reason: "429 Too Many Requests",
-      cause: "provider_rate_limit",
-    });
-  });
-});
-
-describe("Runtime — session-model deterministic cooldown", () => {
-  const missingSession = () =>
-    new Error(
-      'Reflector API error: 400: {"type":"MissingSessionID","message":"Request is missing x-opencode-session"}',
-    );
-
-  function sessionCtx(registry: ReturnType<typeof makeRegistry>, sessionModel: unknown) {
-    return { model: sessionModel, modelRegistry: registry, hasUI: false };
-  }
-
-  it("cools the session model on deterministic errors so resolveModel skips it", async () => {
-    writeConfig({ sessionFallback: true });
-    const { Runtime } = await import("../src/om/runtime.js");
-    const runtime = new Runtime();
-    runtime.ensureConfig(testDir);
-    const registry = makeRegistry([]);
-    const sessionModel = makeModel("om-session", "opencode-go");
-
-    const first = await runtime.resolveModel(sessionCtx(registry, sessionModel));
-    expect(first.ok).toBe(true);
-
-    runtime.recordDeterministicError(
-      first.ok ? first.model : sessionModel,
-      missingSession(),
-      "observer",
-    );
-    expect(readCooldownFile()["opencode-go/om-session"]).toBeDefined();
-
-    const second = await runtime.resolveModel(sessionCtx(registry, sessionModel));
-    expect(second.ok).toBe(false);
-    if (!second.ok) expect(second.reason).toContain("cooldown");
-  });
-
-  it("leaves the session model usable after transient errors", async () => {
-    writeConfig({ sessionFallback: true });
-    const { Runtime } = await import("../src/om/runtime.js");
-    const runtime = new Runtime();
-    runtime.ensureConfig(testDir);
-    const registry = makeRegistry([]);
-    const sessionModel = makeModel("om-session", "opencode-go");
-
-    // A blip on the main model must not disable OM for an hour.
-    runtime.recordDeterministicError(
-      sessionModel,
-      new Error("503 Service Unavailable"),
-      "observer",
-    );
-    expect(readCooldownFile()).toEqual({});
-
-    const result = await runtime.resolveModel(sessionCtx(registry, sessionModel));
-    expect(result.ok).toBe(true);
-  });
-
-  it("ignores malformed resolved models without throwing", async () => {
-    writeConfig({});
-    const { Runtime } = await import("../src/om/runtime.js");
-    const runtime = new Runtime();
-    runtime.ensureConfig(testDir);
-
-    expect(() =>
-      runtime.recordDeterministicError({ provider: "opencode-go" }, missingSession(), "observer"),
-    ).not.toThrow();
-    expect(() =>
-      runtime.recordDeterministicError(null, missingSession(), "observer"),
-    ).not.toThrow();
-    expect(readCooldownFile()).toEqual({});
-  });
-});
-
 describe("Runtime — sessionFallback notification", () => {
-  it("fires info notification when sessionFallback disabled and cooldown-disabled models exhausted chain", async () => {
+  it("fires info notification when sessionFallback disabled and failed models exhausted the chain", async () => {
     writeConfig({
       observerModel: {
         provider: "openrouter",
         id: "primary:free",
-        cooldownHours: 0,
       },
       sessionFallback: false,
     });
@@ -1200,11 +754,7 @@ describe("Runtime — sessionFallback notification", () => {
     runtime.ensureConfig(testDir);
 
     // Simulate: primary model failed → added to failedInCycle
-    runtime.recordRetryableError(
-      { provider: "openrouter", id: "primary:free", cooldownHours: 0 },
-      new Error("connection error"),
-      "observer",
-    );
+    runtime.skipFailedForCycle({ provider: "openrouter", id: "primary:free" });
 
     const notify = vi.fn();
     const registry = makeRegistry([]);
@@ -1301,9 +851,8 @@ describe("Runtime.resolveModel — OAuth/ADC auth", () => {
     const runtime = new Runtime();
     runtime.ensureConfig(testDir);
 
-    // Cool down the primary so we fall through to session model
-    const { recordCooldown } = await import("../src/om/cooldown.js");
-    recordCooldown({ provider: "openrouter", id: "primary:free" }, "429", "observer");
+    // Skip the failed primary so resolution tries the session model.
+    runtime.skipFailedForCycle({ provider: "openrouter", id: "primary:free" });
 
     const registry = {
       models: [makeModel("primary:free", "openrouter")],
@@ -1380,9 +929,8 @@ describe("Runtime.resolveModel — OAuth/ADC auth", () => {
     const runtime = new Runtime();
     runtime.ensureConfig(testDir);
 
-    // Cool down the primary so we fall through to session model
-    const { recordCooldown } = await import("../src/om/cooldown.js");
-    recordCooldown({ provider: "openrouter", id: "primary:free" }, "429", "observer");
+    // Skip the failed primary so resolution tries the session model.
+    runtime.skipFailedForCycle({ provider: "openrouter", id: "primary:free" });
 
     const registry = {
       models: [makeModel("primary:free", "openrouter")],
@@ -1661,8 +1209,8 @@ describe("Runtime — per-run notice collection (warning spam gate)", () => {
     runtime.emitNotice(
       true,
       { notify },
-      "cooldown:observer:stepfun/s",
-      "Observational memory: observer skipping stepfun/s (cooldown — details in cooldown log)",
+      "failed:observer:stepfun/s",
+      "Observational memory: observer skipping stepfun/s (failed this cycle)",
       "info",
     );
 
@@ -1678,7 +1226,7 @@ describe("Runtime — per-run notice collection (warning spam gate)", () => {
     expect(level).toBe("warning");
     expect(summary).toContain("model openrouter/missing not found");
     expect(summary).toContain("(×2)");
-    expect(summary).toContain("cooldown — details in cooldown log");
+    expect(summary).toContain("failed this cycle");
     expect(summary.split(";")).toHaveLength(2);
   });
 
@@ -1731,15 +1279,15 @@ describe("Runtime — per-run notice collection (warning spam gate)", () => {
     runtime.emitNotice(
       true,
       { notify },
-      "cooldown:observer:stepfun/s",
-      "Observational memory: observer skipping stepfun/s (cooldown)",
+      "failed:observer:stepfun/s",
+      "Observational memory: observer skipping stepfun/s (failed this cycle)",
       "info",
     );
 
     // Resolve-time notices have their own per-run dedupe + end-of-run summary,
     // so they must not consume the progress-toast slot: the observer turn-cap
     // checkpoint (via tryEmitWorkerInfo) has to stay visible even when a
-    // cooldown/skip notice fired first in the same run.
+    // model skip notice fired first in the same run.
     expect(runtime.tryEmitInfo(true, { notify }, "Observational memory: progress")).toBe(true);
   });
 

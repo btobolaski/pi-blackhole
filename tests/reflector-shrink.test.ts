@@ -10,8 +10,7 @@
  *
  * Harness: real Runtime, real runReflectorStage (exported for testability
  * like runObserverStage), module-mocked worker, real model resolution
- * against a registry double. getAgentDir is mocked to tmp so the (old)
- * persisted cooldown writes land in isolation.
+ * against a registry double. getAgentDir is mocked to isolate test state.
  */
 import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -23,19 +22,6 @@ const testDir = join(tmpdir(), `pi-blackhole-reflector-shrink-${Date.now()}`);
 vi.mock("@earendil-works/pi-coding-agent", async (importOriginal) => {
   const actual = (await importOriginal()) as Record<string, unknown>;
   return { ...actual, getAgentDir: () => testDir };
-});
-
-const recordCooldownSpy = vi.hoisted(() => vi.fn());
-
-vi.mock("../src/om/cooldown.js", async (importOriginal) => {
-  const actual = (await importOriginal()) as Record<string, unknown>;
-  return {
-    ...actual,
-    recordCooldown: (...args: unknown[]) => {
-      recordCooldownSpy(...args);
-      return (actual.recordCooldown as (...a: unknown[]) => unknown)(...args);
-    },
-  };
 });
 
 import type { ConsolidationCtx } from "../src/om/consolidation.js";
@@ -142,7 +128,6 @@ beforeEach(() => {
       },
     ],
   }));
-  recordCooldownSpy.mockClear();
 });
 
 afterEach(() => {
@@ -171,10 +156,10 @@ async function runStage(
 }
 
 describe("reflector shrink-to-fit batching", () => {
-  test("thinking-only cooldownHours: 0 handles a session-model failure in the batch path", async () => {
+  test("thinking-only config handles a session-model failure in the batch path", async () => {
     const { entries } = poolBranch(13, 10_000);
     const runtime = makeRuntime();
-    runtime.config.reflectorModel = { thinking: "low", cooldownHours: 0 };
+    runtime.config.reflectorModel = { thinking: "low" };
     runtime.config.sessionFallback = true;
     const sessionModel = {
       provider: "session-provider",
@@ -190,9 +175,8 @@ describe("reflector shrink-to-fit batching", () => {
     expect(runReflectorSpy).toHaveBeenCalledOnce();
     expect(runtime.sizeSkippedInCycle.has("session-provider/session-model")).toBe(true);
     expect(runtime.failedInCycle.has("session-provider/session-model")).toBe(true);
-    expect(recordCooldownSpy).not.toHaveBeenCalled();
   });
-  test("unsplittable output-length batch skips by size without cooling or advancing", async () => {
+  test("unsplittable output-length batch skips by size without advancing", async () => {
     const { entries } = poolBranch(13, 10_000);
     const runtime = makeRuntime();
     runtime.config.reflectorModel = { provider: "test-shr", id: "length-cut" };
@@ -205,11 +189,10 @@ describe("reflector shrink-to-fit batching", () => {
     expect(runReflectorSpy.mock.calls.length).toBeGreaterThan(1);
     expect(runReflectorSpy.mock.calls.at(-1)?.[0].observations).toHaveLength(1);
     expect(appendEntry).not.toHaveBeenCalled();
-    expect(recordCooldownSpy).not.toHaveBeenCalled();
     expect(runtime.sizeSkippedInCycle.has("test-shr/length-cut")).toBe(true);
   });
 
-  test("unsplittable turn-cap batch skips in-cycle without cooling or advancing", async () => {
+  test("unsplittable turn-cap batch skips in-cycle without advancing", async () => {
     const { entries } = poolBranch(13, 10_000);
     const runtime = makeRuntime();
     runtime.config.reflectorModel = { provider: "test-shr", id: "turn-cap" };
@@ -222,7 +205,6 @@ describe("reflector shrink-to-fit batching", () => {
     expect(runReflectorSpy.mock.calls.length).toBeGreaterThan(1);
     expect(runReflectorSpy.mock.calls.at(-1)?.[0].observations).toHaveLength(1);
     expect(appendEntry).not.toHaveBeenCalled();
-    expect(recordCooldownSpy).not.toHaveBeenCalled();
     expect(runtime.failedInCycle.has("test-shr/turn-cap")).toBe(true);
     expect(runtime.turnCapSkippedInCycle.has("test-shr/turn-cap")).toBe(true);
   });
@@ -281,7 +263,6 @@ describe("reflector shrink-to-fit batching", () => {
 
     expect(outcome.outcome).toBe("abort");
     expect(runReflectorSpy).not.toHaveBeenCalled();
-    expect(recordCooldownSpy).not.toHaveBeenCalled();
   });
 
   test("a fitting run dispatches the preflight output allowance", async () => {

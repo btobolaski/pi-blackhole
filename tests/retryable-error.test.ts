@@ -2,12 +2,12 @@ import { describe, expect, it } from "vitest";
 
 import {
   AUTO_RETRY_ERROR_RE,
-  classifyCooldownCause,
   getDiscardedCount,
   isContentRefusalError,
-  isCooldownWorthyError,
   isDeterministicError,
+  isRateLimitError,
   isRetryableError,
+  isTransientProviderError,
   withDiscardedCount,
   WorkerStreamError,
 } from "../src/om/retryable-error.js";
@@ -48,9 +48,8 @@ describe("withDiscardedCount", () => {
 });
 
 // Issue: OpenCode Go gateway rejects worker requests without x-opencode-session
-// (400 MissingSessionID). That 400 is deterministic — retrying the same model
-// cannot succeed — so it must cool the model down and engage fallbacks instead
-// of retrying identically every consolidation cycle.
+// (400 MissingSessionID). This is a deterministic error: a retry with the same
+// provider settings still cannot supply the required header.
 const MISSING_SESSION_BODY =
   'Reflector API error: 400: {"type":"MissingSessionID","message":"Error from provider (Console Go): Request is missing x-opencode-session. External coding-agent clients must send a stable x-opencode-session header."}';
 
@@ -60,7 +59,6 @@ describe("deterministic client errors", () => {
     expect(isDeterministicError(error)).toBe(true);
     // Transient retry would never heal this — documents the axis split.
     expect(isRetryableError(error)).toBe(false);
-    expect(isCooldownWorthyError(error)).toBe(true);
   });
 
   it("classifies framed 4xx statuses as deterministic", () => {
@@ -126,7 +124,6 @@ describe("deterministic client errors", () => {
 
   it("accepts string (non-Error) inputs", () => {
     expect(isDeterministicError("MissingSessionID")).toBe(true);
-    expect(isCooldownWorthyError("HTTP 403 Forbidden")).toBe(true);
   });
 });
 
@@ -155,60 +152,6 @@ describe("content refusals", () => {
       "Observer API error: 400 Bad Request: request violates our usage policy",
     );
     expect(isDeterministicError(error)).toBe(false);
-    expect(isCooldownWorthyError(error)).toBe(false);
-    expect(classifyCooldownCause(error)).toBe("content_refusal");
-  });
-});
-
-describe("cooldown cause classification", () => {
-  it.each([
-    [new Error("Observer API error: WebSocket error"), "provider_transient"],
-    [new Error("overloaded_error"), "provider_transient"],
-    [new Error("HTTP 503 Service Unavailable"), "provider_transient"],
-    [new Error("HTTP 529 Overloaded"), "provider_transient"],
-    [new Error("try again later"), "provider_transient"],
-    [new Error("ECONNRESET"), "provider_transient"],
-    [new Error("socket hang up"), "provider_transient"],
-    [new TypeError("fetch failed"), "provider_transient"],
-    [new TypeError("terminated"), "provider_transient"],
-    [
-      Object.assign(new TypeError("body read failed"), { cause: { code: "UND_ERR_BODY_TIMEOUT" } }),
-      "provider_transient",
-    ],
-    [new Error("429 Too Many Requests"), "provider_rate_limit"],
-    [new Error("rate limit exceeded"), "provider_rate_limit"],
-    [new Error("insufficient_quota"), "provider_rate_limit"],
-    [new Error("Your credit balance is too low"), "provider_rate_limit"],
-    [new Error("billing hard limit reached"), "provider_rate_limit"],
-    [new Error("HTTP 401 Unauthorized"), "provider_configuration"],
-    [new Error("HTTP 404 model not found"), "provider_configuration"],
-    [new Error("MissingSessionID"), "provider_configuration"],
-    [new Error("HTTP 400 Bad Request: maximum context length is 8192 tokens"), "request_local"],
-    [new Error("HTTP 400 Bad Request: invalid thinking level"), "request_local"],
-    [
-      new Error("Observer API error: 400 Bad Request: request violates our usage policy"),
-      "content_refusal",
-    ],
-    [new Error("all good"), "unknown"],
-  ])("classifies %s as %s", (error, cause) => {
-    expect(classifyCooldownCause(error)).toBe(cause);
-  });
-
-  it("keeps local execution errors local even when they mention a provider status", () => {
-    expect(
-      classifyCooldownCause(new TypeError("Cannot read properties of undefined: HTTP 503")),
-    ).toBe("local_execution");
-    expect(classifyCooldownCause(new DOMException("The operation was aborted", "AbortError"))).toBe(
-      "local_execution",
-    );
-  });
-
-  it("checks content refusal before deterministic framing and rate-limit status", () => {
-    expect(
-      classifyCooldownCause(
-        new Error("HTTP 403 quota exceeded: request violates our usage policy"),
-      ),
-    ).toBe("content_refusal");
   });
 });
 
@@ -303,7 +246,16 @@ describe("real provider limit and transient messages", () => {
     ["Your account session expired", "unknown"],
     ["Your account token expired", "unknown"],
   ])("classifies %s as %s", (message, cause) => {
-    expect(classifyCooldownCause(new Error(message))).toBe(cause);
+    const error = new Error(message);
+    // Provider wording can match both retryable predicates (e.g. quota with a
+    // retry time). Check priority without requiring exclusive matches.
+    const matches = [
+      ["content_refusal", isContentRefusalError(error)],
+      ["provider_rate_limit", isRateLimitError(error)],
+      ["provider_transient", isTransientProviderError(error)],
+      ["provider_configuration", isDeterministicError(error)],
+    ];
+    expect(matches.find(([, matched]) => matched)?.[0] ?? "unknown").toBe(cause);
   });
 
   it.each([
@@ -313,7 +265,7 @@ describe("real provider limit and transient messages", () => {
     [Object.assign(new Error("Request failed"), { status: "503" }), "provider_transient"],
     [Object.assign(new Error("Request failed"), { status: 400 }), "unknown"],
   ])("reads numeric status fields: %s", (error, cause) => {
-    expect(classifyCooldownCause(error)).toBe(cause);
+    expect(isTransientProviderError(error)).toBe(cause === "provider_transient");
   });
 });
 
@@ -341,7 +293,7 @@ describe("retryable error classification", () => {
 
   // The numeric alternatives must not match as substrings: token counts,
   // row counts, and port-like numbers flow through the same logs and must
-  // not read as provider statuses on the retryable/cooldownWorthy axis.
+  // not read as provider statuses on the retryable axis.
   it("does not match status codes embedded in larger numbers", () => {
     expect(isRetryableError(new Error("processed 1500 tokens"))).toBe(false);
     expect(isRetryableError(new Error("processed 5000 rows"))).toBe(false);
@@ -350,13 +302,7 @@ describe("retryable error classification", () => {
   });
 });
 
-describe("cooldown-worthy errors (transient OR deterministic)", () => {
-  it("keeps transient failures cooldown-worthy", () => {
-    expect(isCooldownWorthyError(new Error("429 Too Many Requests"))).toBe(true);
-    expect(isCooldownWorthyError(new Error("503 Service Unavailable"))).toBe(true);
-    expect(isCooldownWorthyError(new Error("upstream connect timeout"))).toBe(true);
-  });
-
+describe("retryable and deterministic errors", () => {
   it("keeps transient/detail axes separate", () => {
     // 429 is transient (same model, later) — not deterministic.
     expect(isRetryableError(new Error("429 Too Many Requests"))).toBe(true);
@@ -367,6 +313,5 @@ describe("cooldown-worthy errors (transient OR deterministic)", () => {
     const error = new Error("all good");
     expect(isRetryableError(error)).toBe(false);
     expect(isDeterministicError(error)).toBe(false);
-    expect(isCooldownWorthyError(error)).toBe(false);
   });
 });

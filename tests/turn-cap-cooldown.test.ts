@@ -1,10 +1,10 @@
-/** Real pipeline, resolver and disk persistence; only workers and host directory are faked. */
+/** Real pipeline and resolver; only workers and host directory are faked. */
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Runtime } from "../src/om/runtime.js";
-import { makeModelResolver, runConsolidationPipeline } from "../src/om/consolidation.js";
+import { runConsolidationPipeline } from "../src/om/consolidation.js";
 import { WorkerStreamError } from "../src/om/retryable-error.js";
 import { createExtensionApiDouble } from "./fixtures/pi-extension-api.js";
 import { observation, observationsRecordedEntry, rawMessage } from "./fixtures/session.js";
@@ -23,14 +23,8 @@ vi.mock("../src/om/agents/reflector/agent.js", () => ({ runReflector: workers.re
 vi.mock("../src/om/agents/dropper/agent.js", () => ({ runDropper: workers.dropper }));
 
 type Stage = "observer" | "reflector" | "dropper";
-type Entry = { until: string; reason: string; stage: Stage };
 const identity = { provider: "probe", id: "compactor" };
 const key = "probe/compactor";
-const now = new Date("2026-10-16T00:00:00.000Z");
-function cooldowns(): Record<string, Entry> {
-  const file = join(host.dir, "pi-blackhole/pi-blackhole-cooldown.json");
-  return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
-}
 function fixture(stage: Stage = "observer", contextWindow = 1_000_000) {
   const runtime = new Runtime(host.dir);
   runtime.configLoaded = true;
@@ -75,9 +69,9 @@ function fixture(stage: Stage = "observer", contextWindow = 1_000_000) {
       hasConfiguredAuth: () => true,
       getApiKeyAndHeaders: async () => ({ ok: true as const, apiKey: "fake-probe-key" }),
     },
-    sessionManager: { getBranch: () => entries, getSessionId: () => "cooldown-probe" },
+    sessionManager: { getBranch: () => entries, getSessionId: () => "failure-probe" },
   };
-  const generation = runtime.captureGeneration("cooldown-probe");
+  const generation = runtime.captureGeneration("failure-probe");
   return {
     runtime,
     ctx,
@@ -87,9 +81,7 @@ function fixture(stage: Stage = "observer", contextWindow = 1_000_000) {
 }
 
 beforeEach(() => {
-  host.dir = mkdtempSync(join(tmpdir(), "blackhole-cooldown-probe-"));
-  vi.useFakeTimers({ toFake: ["Date"] });
-  vi.setSystemTime(now);
+  host.dir = mkdtempSync(join(tmpdir(), "blackhole-failure-probe-"));
   workers.observer.mockReset().mockResolvedValue({
     observations: [],
     emptyReason: { kind: "no_new_content" },
@@ -99,12 +91,11 @@ beforeEach(() => {
   workers.dropper.mockReset().mockResolvedValue([]);
 });
 afterEach(() => {
-  vi.useRealTimers();
   rmSync(host.dir, { recursive: true, force: true });
   host.dir = "";
 });
 
-describe("worker turn-cap cooldown isolation", () => {
+describe("worker turn-cap stage skips", () => {
   test.each(["observer", "reflector", "dropper"] as const)(
     "%s skips a turn cap only in-cycle",
     async (stage) => {
@@ -113,28 +104,21 @@ describe("worker turn-cap cooldown isolation", () => {
         new WorkerStreamError(`${stage} turn cap exhausted`, 0, true),
       );
       const skip = vi.spyOn(f.runtime, "skipFailedForCycle");
-      const cool = vi.spyOn(f.runtime, "recordRetryableError");
       await f.run();
       // Reflector/dropper retain the existing one-item shrink retry after the normal catch.
       expect(workers[stage]).toHaveBeenCalledTimes(stage === "observer" ? 1 : 2);
-      expect(cooldowns()).toEqual({});
       expect(skip).toHaveBeenCalledWith(identity, "turn_cap");
-      expect(cool).not.toHaveBeenCalled();
       expect(f.runtime.turnCapSkippedInCycle.has(key)).toBe(true);
-      f.runtime.failedInCycle.clear();
-      f.runtime.turnCapSkippedInCycle.clear();
-      const resolve = makeModelResolver(f.runtime, f.ctx, f.generation);
-      expect(await resolve(stage)).toBeDefined();
     },
   );
   test.each(["reflector", "dropper"] as const)(
-    "%s still cools provider failures",
+    "%s skips provider failures without persisting them",
     async (stage) => {
       const f = fixture(stage);
       workers[stage].mockRejectedValue(new Error("HTTP 503 Service Unavailable"));
       await f.run();
       expect(workers[stage]).toHaveBeenCalledOnce();
-      expect(cooldowns()[key]?.reason).toBe("HTTP 503 Service Unavailable");
+      expect(f.runtime.failedInCycle.has(key)).toBe(true);
     },
   );
 });

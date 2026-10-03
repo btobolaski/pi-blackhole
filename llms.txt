@@ -31,8 +31,8 @@ Use these terms consistently. The user will encounter them in the config and in 
 | **Compaction** | When the extension compresses old conversation to save context space. Happens automatically or on demand. |
 | **Observational memory** | Durable facts and decisions that survive compaction — the agent remembers them even after old messages are compressed. |
 | **Workers** | Background tasks that extract facts and keep memory tidy. They use separate (cheap/free) models so your main model isn't disturbed. |
-| **Fallback chain** | If the worker's primary model fails (rate limit, timeout), a backup model is tried automatically. Then another. Last resort is your main conversation model. |
-| **Cooldown** | If a model keeps failing, it's temporarily skipped — prevents hammering a broken API. Cooldowns survive Pi restarts. |
+| **Fallback chain** | If the worker's primary model fails (rate limit, timeout), a backup model is tried automatically. Then another. If enabled, the last resort is your main conversation model. |
+| **Stage-local failure** | A failed model is skipped for the rest of the stage and can be tried again in the next stage or run. |
 
 ---
 
@@ -190,7 +190,7 @@ So when the user says "I want to use Qwen 3 Next via OpenRouter", you should che
 > 2. The **memory synthesizer** — runs less often. Distills facts into durable reflections (patterns, constraints, decisions that survive future compressions). Needs stronger reasoning. Benefits from thinking/reasoning support.
 > 3. The **memory pruner** — runs when observations pile up. Removes old or low-value information. Similar capability to the synthesizer.
 >
-> Each worker has a **primary** model and a **fallback chain** — if one fails (rate limit, timeout), the next is tried automatically. Cooldowns prevent hammering broken APIs. Your conversation model is always the very last resort.
+> Each worker has a **primary** model and a **fallback chain** — if one fails (rate limit, timeout), the next is tried automatically. A 30-second retry gate limits failed consolidation runs. Your conversation model is the last resort only if you enable `sessionFallback`.
 >
 > Options:
 > - **Set specific models** for each worker. I'll pick the best available models from your configured providers.
@@ -299,9 +299,9 @@ Based on interview answers, build the config object. Write it to:
   "model": { "provider": "...", "id": "..." },
 
   // ── Per-worker primary models ──
-  "observerModel":  { "provider": "...", "id": "...", "thinking": "low", "cooldownHours": 1, "cooldownMinutesTransient": 5 },
-  "reflectorModel": { "provider": "...", "id": "...", "thinking": "low", "cooldownHours": 1, "cooldownMinutesTransient": 5 },
-  "dropperModel":   { "provider": "...", "id": "...", "thinking": "off", "cooldownHours": 1, "cooldownMinutesTransient": 5 },
+  "observerModel":  { "provider": "...", "id": "...", "thinking": "low" },
+  "reflectorModel": { "provider": "...", "id": "...", "thinking": "low" },
+  "dropperModel":   { "provider": "...", "id": "...", "thinking": "off" },
 
   // ── Per-worker fallback chains (different providers to avoid correlated failures) ──
   "observerFallbackModels":  [ ... ],
@@ -317,7 +317,7 @@ Based on interview answers, build the config object. Write it to:
   "observationsPoolTargetTokens": 10000, // optional — dropper target after pruning; defaults to half of pool max
   "reflectionsPoolMaxTokens": 8000,   // max rendered reflection tokens in compaction output; priority tier (relevance marker or live critical/high support) fills up to half first, rest newest first (0 = uncapped)
   "providerIdleTimeoutMs": 0,          // body-idle timeout between provider response chunks (0/unset = disabled/inherit)
-  "workerAttemptTimeoutMs": 0,         // hard deadline per model attempt (0/unset = disabled, max 2147483647); configured candidates: transient cooldown + fallback; session fallback: once per stage, no cooldown
+  "workerAttemptTimeoutMs": 0,         // hard deadline per model attempt (0/unset = disabled, max 2147483647); skip the failed model for the rest of the stage
   "reflectorInputMaxTokens": 80000,    // reflector prompt token cap
   "dropperInputMaxTokens": 80000,      // budget basis for dropper summaries and reflection evidence
   "dropperPressureThreshold": 0.70,    // pool reaches 70% of observationsPoolMaxTokens → dropper fires without new data (1 disables)
@@ -335,18 +335,11 @@ Each model entry supports these fields:
   "provider": "openrouter",   // required — must be known to Pi (explicit in models.json or built-in)
   "id": "qwen/qwen3-next-80b-a3b-instruct:free",  // required — model ID as the provider knows it
   "thinking": "low",          // optional — "off" | "minimal" | "low" | "medium" | "high" | "xhigh"
-  "cooldownHours": 6,         // optional — hours to skip after rate-limit/config/unknown error (default 1, 0 = disable all persisted cooldowns)
-  "cooldownMinutesTransient": 5, // optional — minutes to skip after network/overload/5xx (default 5, 0 = in-cycle only)
   "contextWindow": 128000     // optional — override Pi's model registry value; used by context window pre-check
 }
 ```
 
-**`cooldownHours: 0` behavior:** When set to 0, the model is never written to the cooldown file on disk, including when a stage falls back to the session model (whether its entry is thinking-only or has a model identity). Instead, failures are tracked in-memory for the current consolidation stage only (`Runtime.failedInCycle` Set in `runtime.ts`). This means:
-- The model is skipped for the rest of the current pipeline stage
-- It's available again on the next pipeline run (no persisted cooldown)
-- Useful for testing or when you don't want cooldown state to persist across restarts
-
-**`cooldownMinutesTransient: 0`** disables only the persisted transient window; rate-limit/configuration/unknown failures still use `cooldownHours`. Content refusals never persist a cooldown, regardless of either setting.
+Worker model failures are scoped to the current stage. Legacy cooldown settings and files are ignored.
 
 ### Context size presets (for fixed numeric thresholds only)
 

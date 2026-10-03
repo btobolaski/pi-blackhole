@@ -11,9 +11,8 @@
  *
  * Harness: real Runtime, real runDropperStage (exported for testability),
  * module-mocked worker, real model resolution against a registry double.
- * getAgentDir is mocked to tmp so the (old) persisted cooldown writes land
- * in isolation. Pool fixtures carry production-shaped stored tokenCounts
- * (pressure sums stored counts, not content).
+ * getAgentDir is mocked to isolate test state. Pool fixtures carry stored tokenCounts
+ * because pressure sums those counts, not content.
  */
 import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,19 +24,6 @@ const testDir = join(tmpdir(), `pi-blackhole-dropper-shrink-${Date.now()}`);
 vi.mock("@earendil-works/pi-coding-agent", async (importOriginal) => {
   const actual = (await importOriginal()) as Record<string, unknown>;
   return { ...actual, getAgentDir: () => testDir };
-});
-
-const recordCooldownSpy = vi.hoisted(() => vi.fn());
-
-vi.mock("../src/om/cooldown.js", async (importOriginal) => {
-  const actual = (await importOriginal()) as Record<string, unknown>;
-  return {
-    ...actual,
-    recordCooldown: (...args: unknown[]) => {
-      recordCooldownSpy(...args);
-      return (actual.recordCooldown as (...a: unknown[]) => unknown)(...args);
-    },
-  };
 });
 
 import type { ConsolidationCtx } from "../src/om/consolidation.js";
@@ -139,7 +125,6 @@ beforeEach(() => {
   // Propose the first two ids of every evaluated batch: the global cap is
   // asserted on the merged union, not on any single batch.
   runDropperSpy.mockImplementation(async (args) => args.observations.slice(0, 2).map((o) => o.id));
-  recordCooldownSpy.mockClear();
 });
 
 afterEach(() => {
@@ -288,7 +273,6 @@ describe("dropper provider input overflow", () => {
       runDropperSpy.mock.calls.slice(1).flatMap(([call]) => call.observations.map((o) => o.id)),
     ).toEqual(ids);
     expect(appendEntry).toHaveBeenCalledOnce();
-    expect(recordCooldownSpy).not.toHaveBeenCalled();
   });
 
   test("splits a provider-rejected preflight batch and commits once", async () => {
@@ -306,7 +290,6 @@ describe("dropper provider input overflow", () => {
       runDropperSpy.mock.calls.slice(1).flatMap(([call]) => call.observations.map((o) => o.id)),
     ).toEqual(ids);
     expect(appendEntry).toHaveBeenCalledOnce();
-    expect(recordCooldownSpy).not.toHaveBeenCalled();
   });
 
   test("does not commit a partial evaluation when a singleton still overflows", async () => {
@@ -326,16 +309,15 @@ describe("dropper provider input overflow", () => {
     ]);
     expect(appendEntry).not.toHaveBeenCalled();
     expect(advance).not.toHaveBeenCalled();
-    expect(recordCooldownSpy).not.toHaveBeenCalled();
   });
 });
 
 describe("dropper shrink-to-fit batching", () => {
-  test("thinking-only cooldownHours: 0 handles a session-model failure in the batch path", async () => {
+  test("thinking-only config handles a session-model failure in the batch path", async () => {
     const { entries } = poolBranch(13, 10_000, 10_000);
     const runtime = makeRuntime();
     runtime.config.observationsPoolMaxTokens = 2_000;
-    runtime.config.dropperModel = { thinking: "low", cooldownHours: 0 };
+    runtime.config.dropperModel = { thinking: "low" };
     runtime.config.sessionFallback = true;
     const sessionModel = {
       provider: "session-provider",
@@ -351,9 +333,8 @@ describe("dropper shrink-to-fit batching", () => {
     expect(runDropperSpy).toHaveBeenCalledOnce();
     expect(runtime.sizeSkippedInCycle.has("session-provider/session-model")).toBe(true);
     expect(runtime.failedInCycle.has("session-provider/session-model")).toBe(true);
-    expect(recordCooldownSpy).not.toHaveBeenCalled();
   });
-  test("unsplittable output-length batch skips by size without cooling or advancing", async () => {
+  test("unsplittable output-length batch skips by size without advancing", async () => {
     const { entries } = poolBranch(13, 10_000, 10_000);
     const runtime = makeRuntime();
     runtime.config.dropperModel = { provider: "test-shr", id: "length-cut" };
@@ -366,11 +347,10 @@ describe("dropper shrink-to-fit batching", () => {
     expect(runDropperSpy.mock.calls.length).toBeGreaterThan(1);
     expect(runDropperSpy.mock.calls.at(-1)?.[0].observations).toHaveLength(1);
     expect(appendEntry).not.toHaveBeenCalled();
-    expect(recordCooldownSpy).not.toHaveBeenCalled();
     expect(runtime.sizeSkippedInCycle.has("test-shr/length-cut")).toBe(true);
   });
 
-  test("unsplittable turn-cap batch skips in-cycle without cooling or advancing", async () => {
+  test("unsplittable turn-cap batch skips in-cycle without advancing", async () => {
     const { entries } = poolBranch(13, 10_000, 10_000);
     const runtime = makeRuntime();
     runtime.config.dropperModel = { provider: "test-shr", id: "turn-cap" };
@@ -381,7 +361,6 @@ describe("dropper shrink-to-fit batching", () => {
     expect(runDropperSpy.mock.calls.length).toBeGreaterThan(1);
     expect(runDropperSpy.mock.calls.at(-1)?.[0].observations).toHaveLength(1);
     expect(appendEntry).not.toHaveBeenCalled();
-    expect(recordCooldownSpy).not.toHaveBeenCalled();
     expect(runtime.failedInCycle.has("test-shr/turn-cap")).toBe(true);
     expect(runtime.turnCapSkippedInCycle.has("test-shr/turn-cap")).toBe(true);
   });
@@ -438,7 +417,7 @@ describe("dropper shrink-to-fit batching", () => {
     }
   });
 
-  test("a size mismatch cools nothing: the model is offered again next cycle", async () => {
+  test("an under-target pool skips the dropper call", async () => {
     const { entries } = poolBranch(2, 5750, 10);
     const runtime = makeRuntime();
     runtime.config.observationsPoolMaxTokens = 1_000_000;
@@ -446,11 +425,9 @@ describe("dropper shrink-to-fit batching", () => {
 
     const { outcome } = await runStage(runtime, entries, fakeRegistry(20_000));
 
-    // Settles instead of wedging: the under-target pool commits empty (no
-    // model call, no cooldown), so the model stays available next cycle.
+    // The under-target pool commits an empty batch without a model call.
     expect(outcome).toBe("continue");
     expect(runDropperSpy).not.toHaveBeenCalled();
-    expect(recordCooldownSpy).not.toHaveBeenCalled();
   });
 
   test("a fitting run dispatches the preflight output allowance", async () => {

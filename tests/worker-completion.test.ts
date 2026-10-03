@@ -438,7 +438,7 @@ describe("reflector completion strictness", () => {
       maxTurns: 1,
     }).catch((caught: unknown) => caught);
 
-    // A provider error keeps its own classification (deterministic cooldown
+    // A provider error keeps its own classification (deterministic error handling
     // depends on its message): error turns never spend budget, so the cap did
     // not cause it, and the run must not masquerade as a config limit.
     expect(error).toBeInstanceOf(WorkerStreamError);

@@ -630,86 +630,21 @@ describe("Config with model IDs containing slashes and colons", () => {
     expect(config.observerModel).toBeUndefined();
   });
 
-  it("parses cooldownHours on model config", async () => {
-    const { loadUnifiedConfig } = await import("../src/core/unified-config.js");
+  it("ignores legacy cooldown options", async () => {
     writeConfig({
-      observerModel: {
-        provider: "openrouter",
-        id: "google/gemma-4-26b-a4b-it:free",
-        cooldownHours: 12,
-      },
+      observerModel: { provider: "openrouter", id: "model", cooldownHours: 12, cooldownMinutesTransient: 15 },
     });
-    const config = loadUnifiedConfig(testDir);
-    expect(config.observerModel!.cooldownHours).toBe(12);
-  });
-
-  it("parses cooldownHours: 0 as valid (cooldown disabled)", async () => {
     const { loadUnifiedConfig } = await import("../src/core/unified-config.js");
-    writeConfig({
-      observerModel: {
-        provider: "openrouter",
-        id: "some-model:free",
-        cooldownHours: 0,
-      },
-    });
     const config = loadUnifiedConfig(testDir);
-    expect(config.observerModel!.cooldownHours).toBe(0);
-  });
-
-  it("parses cooldownMinutesTransient on model config", async () => {
-    const { loadUnifiedConfig } = await import("../src/core/unified-config.js");
-    writeConfig({
-      observerModel: {
-        provider: "openrouter",
-        id: "google/gemma-4-26b-a4b-it:free",
-        cooldownMinutesTransient: 15,
-      },
-    });
-    const config = loadUnifiedConfig(testDir);
-    expect(config.observerModel!.cooldownMinutesTransient).toBe(15);
-  });
-
-  it("parses cooldownMinutesTransient: 0 as valid (in-cycle only)", async () => {
-    const { loadUnifiedConfig } = await import("../src/core/unified-config.js");
-    writeConfig({
-      observerModel: {
-        provider: "openrouter",
-        id: "some-model:free",
-        cooldownMinutesTransient: 0,
-      },
-    });
-    const config = loadUnifiedConfig(testDir);
-    expect(config.observerModel!.cooldownMinutesTransient).toBe(0);
-  });
-
-  it("parses cooldownMinutesTransient on a thinking-only modifier", async () => {
-    const { loadUnifiedConfig } = await import("../src/core/unified-config.js");
-    writeConfig({ observerModel: { thinking: "low", cooldownMinutesTransient: 2 } });
-    const config = loadUnifiedConfig(testDir);
-    expect(config.observerModel!.cooldownMinutesTransient).toBe(2);
-  });
-
-  it("rejects invalid cooldownMinutesTransient values", async () => {
-    const { loadUnifiedConfig } = await import("../src/core/unified-config.js");
-    for (const value of [-1, 1.5, "5"]) {
-      writeConfig({
-        observerModel: {
-          provider: "openrouter",
-          id: "some-model:free",
-          cooldownMinutesTransient: value,
-        },
-      });
-      const config = loadUnifiedConfig(testDir);
-      expect(config.observerModel!.cooldownMinutesTransient).toBeUndefined();
-    }
+    expect(config.observerModel).toEqual({ provider: "openrouter", id: "model" });
   });
 
   it("parses fallback model arrays", async () => {
     const { loadUnifiedConfig } = await import("../src/core/unified-config.js");
     writeConfig({
       observerFallbackModels: [
-        { provider: "openrouter", id: "fb1:free", cooldownHours: 6 },
-        { provider: "openrouter", id: "fb2:free", cooldownHours: 2 },
+        { provider: "openrouter", id: "fb1:free" },
+        { provider: "openrouter", id: "fb2:free" },
       ],
       reflectorFallbackModels: [{ provider: "cerebras", id: "llama-3.3-70b", thinking: "low" }],
       dropperFallbackModels: [],
@@ -717,7 +652,6 @@ describe("Config with model IDs containing slashes and colons", () => {
     const config = loadUnifiedConfig(testDir);
     expect(config.observerFallbackModels).toHaveLength(2);
     expect(config.observerFallbackModels![0].id).toBe("fb1:free");
-    expect(config.observerFallbackModels![0].cooldownHours).toBe(6);
     expect(config.observerFallbackModels![1].id).toBe("fb2:free");
     expect(config.reflectorFallbackModels).toHaveLength(1);
     expect(config.reflectorFallbackModels![0].thinking).toBe("low");

@@ -1,16 +1,13 @@
 /**
  * Shared retryable-error regex and detection function.
  *
- * Extracted from compaction-trigger.ts and cooldown.ts which had diverging
- * copies of the same logic. This is the single source of truth.
- *
- * Now also re-exports Pi's context-overflow detection from @earendil-works/pi-ai,
+ * Re-exports Pi's context-overflow detection from @earendil-works/pi-ai,
  * avoiding the need to duplicate 20+ provider-specific overflow patterns.
  */
 
 import { isContextOverflow } from "@earendil-works/pi-ai";
 
-/** Rate-limit, quota, billing and payment failures (same long cooldown). */
+/** Rate-limit, quota, billing and payment failures. */
 const RATE_LIMIT_ERROR_SOURCE = [
   "rate.?limit",
   "rate increased too quickly",
@@ -43,7 +40,7 @@ const RATE_LIMIT_ERROR_SOURCE = [
 const TRANSIENT_HTTP_STATUS_SOURCE =
   "(?:^\\s*|\\bHTTP(?:/[\\d.]+)?\\s+|\\bstatus(?:Code|_code)?\\s*:?\\s*|\\berror\\s*[:(]?\\s*|\\bcode\\s*:?\\s*|\\bresponse\\s+(?:status|code)\\s*:?\\s*)5\\d{2}\\b";
 
-/** Network, overload and 5xx failures (short cooldown, retry the same model later). */
+/** Network, overload and 5xx failures. */
 const TRANSIENT_ERROR_SOURCE = [
   "overloaded",
   "provider.?returned.?error",
@@ -130,10 +127,8 @@ const ACCOUNT_RESTRICTION_RE =
 
 /**
  * Pi's auto-retry heuristic, used by the compaction trigger to avoid running
- * while the host may retry the same assistant turn. Deliberately narrower than
- * the cooldown classifier: quota/plan-limit failures are still classified for
- * cooldown purposes, but Pi does not auto-retry them, so they must not suppress
- * a compaction pass.
+ * while the host may retry the same assistant turn. Quota and plan-limit
+ * failures do not auto-retry, so they must not suppress a compaction pass.
  */
 const AUTO_RETRY_ERROR_SOURCE = [
   "overloaded",
@@ -169,7 +164,7 @@ const AUTO_RETRY_ERROR_SOURCE = [
 
 export const AUTO_RETRY_ERROR_RE = new RegExp(AUTO_RETRY_ERROR_SOURCE, "i");
 
-/** Broad retryable classification used by the cooldown/debug paths. */
+/** Broad retryable classification used by worker diagnostics. */
 export const RETRYABLE_ERROR_RE = new RegExp(
   `${RATE_LIMIT_ERROR_SOURCE}|${TRANSIENT_ERROR_SOURCE}`,
   "i",
@@ -275,37 +270,10 @@ export function isRetryableError(error: unknown): boolean {
 }
 
 /**
- * The policy-relevant cause of a worker/model failure. The consolidation stage
- * uses this instead of inferring the cooldown from the error text at each call
- * site; local, request-local and content-refusal failures never persist.
- */
-export type CooldownCause =
-  | "local_execution"
-  | "content_refusal"
-  | "request_local"
-  | "provider_rate_limit"
-  | "provider_configuration"
-  | "provider_transient"
-  | "unknown";
-
-/** Classify an error for cooldown policy. Order matters: see the predicates above. */
-export function classifyCooldownCause(error: unknown): CooldownCause {
-  if (isLocalExecutionError(error)) return "local_execution";
-  if (isAccountRestrictionError(error)) return "provider_configuration";
-  if (isContentRefusalError(error)) return "content_refusal";
-  if (isRequestLocalError(error)) return "request_local";
-  if (isRateLimitError(error)) return "provider_rate_limit";
-  if (isDeterministicError(error)) return "provider_configuration";
-  if (isTransientProviderError(error)) return "provider_transient";
-  return "unknown";
-}
-
-/**
  * Deterministic client errors: retrying the same model cannot succeed without
  * a config/header fix (missing provider-required headers, bad credentials,
- * unknown model, rejected payload). Unlike transient `isRetryableError`
- * failures (same model, later), these must engage the fallback chain and
- * cool the broken model down instead of burning every consolidation cycle.
+ * unknown model, rejected payload). This diagnostic is distinct from a
+ * transient error that could succeed on a later attempt.
  *
  * Anchored on explicit signals to avoid false positives from token counts
  * (e.g. "~401-token chunk") — framed codes match with an error framing
@@ -389,7 +357,7 @@ function isAttachable(value: unknown): value is object {
  * rethrowing, then return that value unchanged. Deliberately not wrapped in
  * `WorkerStreamError`: the consolidation stage's catch switches on the identity
  * of stale-context and timeout errors, and replacing one with a stream error
- * would send it down the cooldown path instead of aborting or breaking.
+ * would send it down the ordinary failure path instead of aborting or breaking.
  */
 export function withDiscardedCount<T>(thrown: T, count: number): T {
   if (isAttachable(thrown)) {
@@ -429,8 +397,8 @@ export function isDeterministicError(error: unknown): boolean {
   // The worker's `… API error: ` framing is not provider text. Leaving it in
   // would let the word "error" satisfy DETERMINISTIC_SIGNAL_RE on every message
   // these workers produce, so BARE_DETERMINISTIC_CODE_RE alone would decide and
-  // a status-shaped token anywhere in the body (`processed 401 rows`) would cool
-  // the model for an hour. DETERMINISTIC_ERROR_RE above still sees the framing,
+  // a token such as `processed 401 rows` could be misreported as a provider error.
+  // DETERMINISTIC_ERROR_RE above still sees the framing,
   // which is what makes a bare code that *opens* the provider text — a status
   // line — read as the status it is.
   const providerText = message.replace(WORKER_FRAMING_RE, "");
@@ -439,24 +407,7 @@ export function isDeterministicError(error: unknown): boolean {
   );
 }
 
-/**
- * Cooldown-worthy errors: transient (retry the same model later) or
- * deterministic (try a fallback now, cool the broken model). The consolidation
- * pipeline observes both axes (`cooldownWorthy` in stage error debug logs);
- * candidate cooldowns are recorded regardless, while deterministic failures
- * additionally cool the resolved session model via `recordDeterministicError`.
- */
-export function isCooldownWorthyError(error: unknown): boolean {
-  return (
-    !isLocalExecutionError(error) &&
-    !isRequestLocalError(error) &&
-    !isContentRefusalError(error) &&
-    (isRetryableError(error) || isDeterministicError(error))
-  );
-}
-
-/** Detect Pi's "extension ctx is stale" error from session replacement/reload.
- *  These are not model errors and must not be recorded as cooldowns. */
+/** Detect Pi's "extension ctx is stale" error from session replacement or reload. */
 export function isStaleExtensionContextError(error: unknown): boolean {
   let message: string;
   if (error instanceof Error) {
@@ -467,44 +418,6 @@ export function isStaleExtensionContextError(error: unknown): boolean {
     message = String(error || "");
   }
   return message.includes("extension ctx is stale") || message.includes("ctx is stale");
-}
-
-/** Local execution failures do not establish provider/model unavailability. */
-export function isLocalExecutionError(error: unknown): boolean {
-  const fields = error !== null && typeof error === "object" ? error : undefined;
-  const name = fields && "name" in fields ? fields.name : undefined;
-  const code = fields && "code" in fields ? fields.code : undefined;
-  const message = fields && "message" in fields ? String(fields.message) : String(error || "");
-  const text = message.replace(WORKER_FRAMING_RE, "");
-  const cause = fields && "cause" in fields ? fields.cause : undefined;
-  const causeCode =
-    cause !== null && typeof cause === "object" && "code" in cause ? cause.code : undefined;
-  // Fetch/undici reject transport and mid-body failures with TypeError too.
-  if (
-    name === "TypeError" &&
-    (/^(?:fetch failed|Failed to fetch|terminated|NetworkError when attempting to fetch resource\.?)$/i.test(
-      text,
-    ) ||
-      (typeof causeCode === "string" && causeCode.startsWith("UND_ERR_")))
-  )
-    return false;
-  return (
-    name === "AbortError" ||
-    name === "TypeError" ||
-    name === "ReferenceError" ||
-    name === "SyntaxError" ||
-    name === "RangeError" ||
-    code === "ERR_MODULE_NOT_FOUND" ||
-    code === "MODULE_NOT_FOUND" ||
-    /^Cannot find (?:module|package) /i.test(text) ||
-    // Framed provider text can describe malformed responses, not local bugs.
-    (!WORKER_FRAMING_RE.test(message) &&
-      /^(?:Cannot read properties of |[\w$]+ is not defined\b|(?:TypeError|ReferenceError|SyntaxError):)/i.test(
-        text,
-      )) ||
-    /^(?:The operation was aborted|request aborted|aborted)$/i.test(text) ||
-    isStaleExtensionContextError(error)
-  );
 }
 
 /**

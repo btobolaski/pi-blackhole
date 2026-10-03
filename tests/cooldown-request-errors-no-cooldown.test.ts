@@ -1,11 +1,10 @@
-/** Real pipeline, resolver and disk persistence; only workers and host directory are faked. */
+/** Real pipeline and resolver; only workers and host directory are faked. */
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Runtime } from "../src/om/runtime.js";
-import { recordCooldown } from "../src/om/cooldown.js";
-import { makeModelResolver, runConsolidationPipeline } from "../src/om/consolidation.js";
+import { runConsolidationPipeline } from "../src/om/consolidation.js";
 import { createExtensionApiDouble } from "./fixtures/pi-extension-api.js";
 import { observation, observationsRecordedEntry, rawMessage } from "./fixtures/session.js";
 
@@ -23,14 +22,8 @@ vi.mock("../src/om/agents/reflector/agent.js", () => ({ runReflector: workers.re
 vi.mock("../src/om/agents/dropper/agent.js", () => ({ runDropper: workers.dropper }));
 
 type Stage = "observer" | "reflector" | "dropper";
-type Entry = { until: string; reason: string; stage: Stage };
 const identity = { provider: "probe", id: "compactor" };
 const key = "probe/compactor";
-const now = new Date("2026-10-16T00:00:00.000Z");
-function cooldowns(): Record<string, Entry> {
-  const file = join(host.dir, "pi-blackhole/pi-blackhole-cooldown.json");
-  return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
-}
 function fixture(stage: Stage = "observer", contextWindow = 1_000_000) {
   const runtime = new Runtime(host.dir);
   runtime.configLoaded = true;
@@ -75,9 +68,9 @@ function fixture(stage: Stage = "observer", contextWindow = 1_000_000) {
       hasConfiguredAuth: () => true,
       getApiKeyAndHeaders: async () => ({ ok: true as const, apiKey: "fake-probe-key" }),
     },
-    sessionManager: { getBranch: () => entries, getSessionId: () => "cooldown-probe" },
+    sessionManager: { getBranch: () => entries, getSessionId: () => "failure-probe" },
   };
-  const generation = runtime.captureGeneration("cooldown-probe");
+  const generation = runtime.captureGeneration("failure-probe");
   return {
     runtime,
     ctx,
@@ -87,9 +80,7 @@ function fixture(stage: Stage = "observer", contextWindow = 1_000_000) {
 }
 
 beforeEach(() => {
-  host.dir = mkdtempSync(join(tmpdir(), "blackhole-cooldown-probe-"));
-  vi.useFakeTimers({ toFake: ["Date"] });
-  vi.setSystemTime(now);
+  host.dir = mkdtempSync(join(tmpdir(), "blackhole-failure-probe-"));
   workers.observer.mockReset().mockResolvedValue({
     observations: [],
     emptyReason: { kind: "no_new_content" },
@@ -99,12 +90,11 @@ beforeEach(() => {
   workers.dropper.mockReset().mockResolvedValue([]);
 });
 afterEach(() => {
-  vi.useRealTimers();
   rmSync(host.dir, { recursive: true, force: true });
   host.dir = "";
 });
 
-describe("request-local cooldown isolation", () => {
+describe("request-local worker failures", () => {
   const requestErrors = [
     new Error(
       'Observer API error: {"error":{"code":400,"message":"The input token count (265330) exceeds the maximum number of tokens allowed (262144)","status":"INVALID_ARGUMENT"}}',
@@ -148,39 +138,15 @@ describe("request-local cooldown isolation", () => {
       workers.observer.mockRejectedValue(error);
       await f.run();
       expect(workers.observer).toHaveBeenCalledOnce();
-      expect(cooldowns()).toEqual({});
       expect(f.runtime.failedInCycle.has(key)).toBe(true);
-      f.runtime.failedInCycle.clear();
-      expect(await makeModelResolver(f.runtime, f.ctx, f.generation)("dropper")).toBeDefined();
     },
   );
-  test.each(requestErrors)("session request incompatibility skips in-cycle too: %s", (error) => {
-    const f = fixture();
-    f.runtime.recordDeterministicError(identity, error, "observer");
-    expect(cooldowns()).toEqual({});
-    expect(f.runtime.failedInCycle.has(key)).toBe(true);
-  });
-  test("thinking-only stage cooldownHours: 0 ignores an existing session-model cooldown", async () => {
-    const f = fixture();
-    const sessionModel = { ...identity, contextWindow: 1_000_000, maxTokens: 16_384 };
-    Object.assign(f.runtime.config, {
-      observerModel: { thinking: "low", cooldownHours: 0 },
-      observerFallbackModels: [],
-      sessionFallback: true,
-    });
-    Object.assign(f.ctx, { model: sessionModel });
-    recordCooldown(identity, "HTTP 401 Unauthorized", "observer", "provider_configuration");
-
-    expect(await makeModelResolver(f.runtime, f.ctx, f.generation)("observer")).toMatchObject({
-      source: "session",
-    });
-  });
-  test("an identity-bearing stage entry still controls session-fallback cooldowns", async () => {
+  test("skips a session fallback after authentication failure", async () => {
     const f = fixture();
     const sessionModel = { ...identity, contextWindow: 1_000_000, maxTokens: 16_384 };
     Object.assign(f.runtime.config, {
       model: undefined,
-      observerModel: { provider: "missing", id: "unavailable", cooldownHours: 0 },
+      observerModel: { provider: "missing", id: "unavailable" },
       observerFallbackModels: [],
       sessionFallback: true,
     });
@@ -191,17 +157,16 @@ describe("request-local cooldown isolation", () => {
     await f.run();
 
     expect(workers.observer).toHaveBeenCalledOnce();
-    expect(cooldowns()).toEqual({});
     expect(f.runtime.failedInCycle.has(key)).toBe(true);
   });
   test.each(["observer", "reflector", "dropper"] as const)(
-    "thinking-only stage cooldownHours: 0 disables %s session-model cooldowns",
+    "%s skips a rejected session fallback for the stage",
     async (stage) => {
       const f = fixture(stage);
       const sessionModel = { ...identity, contextWindow: 1_000_000, maxTokens: 16_384 };
       Object.assign(f.runtime.config, {
         model: undefined,
-        [`${stage}Model`]: { thinking: "low", cooldownHours: 0 },
+        [`${stage}Model`]: { thinking: "low" },
         [`${stage}FallbackModels`]: [],
         sessionFallback: true,
       });
@@ -211,56 +176,10 @@ describe("request-local cooldown isolation", () => {
       await f.run();
 
       expect(workers[stage]).toHaveBeenCalled();
-      expect(cooldowns()).toEqual({});
       expect(f.runtime.failedInCycle.has(key)).toBe(true);
     },
   );
-  test("a nonzero thinking-only cooldown controls session-model duration", async () => {
-    const f = fixture();
-    const sessionModel = { ...identity, contextWindow: 1_000_000, maxTokens: 16_384 };
-    Object.assign(f.runtime.config, {
-      model: undefined,
-      observerModel: { thinking: "low", cooldownHours: 4 },
-      observerFallbackModels: [],
-      sessionFallback: true,
-    });
-    Object.assign(f.ctx, { model: sessionModel });
-    workers.observer.mockRejectedValue(new Error("HTTP 401 Unauthorized"));
-
-    await f.run();
-
-    expect(cooldowns()[key]?.until).toBe("2026-10-16T04:00:00.000Z");
-    expect(f.runtime.failedInCycle.has(key)).toBe(false);
-  });
-  test.each([
-    ["HTTP 401 Unauthorized", "2026-10-16T01:00:00.000Z"],
-    ["HTTP 404 model not found", "2026-10-16T01:00:00.000Z"],
-    ["HTTP 503 Service Unavailable", "2026-10-16T00:05:00.000Z"],
-    ["ECONNRESET", "2026-10-16T00:05:00.000Z"],
-    [
-      '400: {"type":"MissingSessionID","message":"Request is missing x-opencode-session"}',
-      "2026-10-16T01:00:00.000Z",
-    ],
-    ["HTTP 400 Bad Request", "2026-10-16T01:00:00.000Z"],
-    ["400 status code (no body)", "2026-10-16T01:00:00.000Z"],
-    [
-      "503 Service Unavailable: upstream status 400: prompt is too long",
-      "2026-10-16T01:00:00.000Z",
-    ],
-    [
-      "HTTP 503 Service Unavailable: upstream status 400: prompt is too long",
-      "2026-10-16T01:00:00.000Z",
-    ],
-    ["HTTP 422 invalid provider configuration", "2026-10-16T01:00:00.000Z"],
-    ["HTTP 401 Unauthorized: payload too large", "2026-10-16T01:00:00.000Z"],
-    ["HTTP 503 invalid thinking level", "2026-10-16T00:05:00.000Z"],
-    ["HTTP 400 Bad Request: context service unavailable", "2026-10-16T01:00:00.000Z"],
-  ])("does not blindly suppress status codes or keywords: %s", (message, until) => {
-    const f = fixture();
-    f.runtime.recordRetryableError(identity, new Error(message), "observer");
-    expect(cooldowns()[key]?.until).toBe(until);
-  });
-  test("a useful close is kept without a misleading cooldown notice", async () => {
+  test("preserves a useful close after a request rejection", async () => {
     const f = fixture();
     const notify = vi.fn();
     const ctx = { ...f.ctx, hasUI: true, ui: { notify } };
@@ -270,19 +189,16 @@ describe("request-local cooldown isolation", () => {
     });
     await runConsolidationPipeline(createExtensionApiDouble(), f.runtime, ctx, f.generation);
     expect(workers.observer).toHaveBeenCalledOnce();
-    expect(f.runtime.getCursor("observer")?.state).toBe("recorded");
-    expect(cooldowns()).toEqual({});
-    expect(notify.mock.calls.some(([message]) => message.includes("model cooled down"))).toBe(
-      false,
-    );
+    expect(f.runtime.getCursor("observer")).toEqual({ entryId: "source", state: "recorded" });
+    expect(notify).toHaveBeenCalledWith(expect.any(String), "warning");
   });
 });
 
-describe("content-refusal cooldown isolation", () => {
+describe("content refusal fallback", () => {
   const refusal =
     'Observer API error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"Your request was rejected as a result of our safety system. Your request may contain material that violates our Terms of Service."}}';
 
-  test("tries the next fallback without persisting a cooldown", async () => {
+  test("tries the next fallback after a refusal", async () => {
     const f = fixture();
     const fallback = { provider: "probe", id: "fallback" };
     Object.assign(f.runtime.config, {
@@ -309,7 +225,6 @@ describe("content-refusal cooldown isolation", () => {
       "compactor",
       "fallback",
     ]);
-    expect(cooldowns()).toEqual({});
   });
 
   test("skips the session fallback for the rest of the stage", async () => {
@@ -328,11 +243,10 @@ describe("content-refusal cooldown isolation", () => {
     await f.run();
 
     expect(workers.observer).toHaveBeenCalledOnce();
-    expect(cooldowns()).toEqual({});
     expect(f.runtime.failedInCycle.has(key)).toBe(true);
   });
 
-  test("keeps a useful close without a cooldown after a refusal", async () => {
+  test("keeps a useful close after a refusal", async () => {
     const f = fixture();
     const notify = vi.fn();
     const ctx = { ...f.ctx, hasUI: true, ui: { notify } };
@@ -343,10 +257,7 @@ describe("content-refusal cooldown isolation", () => {
 
     await runConsolidationPipeline(createExtensionApiDouble(), f.runtime, ctx, f.generation);
 
-    expect(f.runtime.getCursor("observer")?.state).toBe("recorded");
-    expect(cooldowns()).toEqual({});
-    expect(notify.mock.calls.some(([message]) => message.includes("model cooled down"))).toBe(
-      false,
-    );
+    expect(f.runtime.getCursor("observer")).toEqual({ entryId: "source", state: "recorded" });
+    expect(notify).toHaveBeenCalledWith(expect.any(String), "warning");
   });
 });

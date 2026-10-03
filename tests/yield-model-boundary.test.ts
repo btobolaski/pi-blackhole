@@ -5,24 +5,17 @@
  * hook hands the compaction summary to Pi's own summarizer, which runs on the
  * ACTIVE SESSION MODEL (pi captures `this.model` before emitting the event;
  * virtual models re-resolve at request time). That is a separate ownership
- * domain from the OM worker chain: `sessionFallback` and OM cooldown policy do
- * not apply. These tests lock in the observable contract:
+ * domain from the OM worker chain: `sessionFallback` does not apply. These tests lock in the observable contract:
  *
  *  1. Each yield site traces `before_compact.yields_to_pi_summarizer` with the
  *     reason and the session model identity.
- *  2. When the session model sits in one of blackhole's persisted cooldown
- *     windows, the yield emits ONE warning naming the model — the actionable
- *     case where the boundary matters (the user can /model or switch
- *     compactionEngine to "blackhole").
- *  3. Cancel paths never emit the yield trace or toast — cancellation is a
+ *  2. Cancel paths never emit the yield trace or toast — cancellation is a
  *     separate outcome (the issue calls this out explicitly).
  *
- * Mocks follow tests/compact-failed.test.ts (debug-log capture) and
- * tests/cooldown-write-log.test.ts (hoisted getAgentDir so the cooldown file
- * lands in a per-test tmp dir).
+ * Uses the same debug-log capture as tests/compact-failed.test.ts.
  */
 import { describe, test, expect, beforeEach, afterEach, vi } from "vitest";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "os";
 import { join } from "path";
 
@@ -37,7 +30,6 @@ vi.mock("@earendil-works/pi-coding-agent", async (importOriginal) => ({
 }));
 
 import { debugLog } from "../src/om/debug-log.js";
-import { recordCooldown } from "../src/om/cooldown.js";
 import {
   registerBeforeCompactHook,
   PI_VCC_COMPACT_INSTRUCTION,
@@ -131,20 +123,6 @@ function yieldToasts(notifyCalls: Array<{ msg: string; level: string }>): string
   return notifyCalls.filter((c) => c.msg.includes("compaction yielded to Pi")).map((c) => c.msg);
 }
 
-function cooldownFilePath(): string {
-  return join(host.dir, "pi-blackhole", "pi-blackhole-cooldown.json");
-}
-
-/** Arm a persisted cooldown window for the session model. */
-function armSessionModelCooldown(): void {
-  recordCooldown(
-    { provider: SESSION_MODEL.provider, id: SESSION_MODEL.id, cooldownHours: 1 },
-    "HTTP 401 Unauthorized",
-    "observer",
-    "provider_configuration",
-  );
-}
-
 const threeEntries = () => [msg("m1", "user"), msg("m2", "assistant"), msg("m3", "toolResult")];
 
 beforeEach(() => {
@@ -167,7 +145,6 @@ describe("yield sites trace the Pi summarizer boundary", () => {
     expect(traceData("before_compact.yields_to_pi_summarizer")).toMatchObject({
       reason: "compactionEngine_pi_default",
       model: "prov/main-1",
-      cooldownActive: false,
     });
     expect(yieldToasts(notifyCalls)).toHaveLength(0);
   });
@@ -231,7 +208,6 @@ describe("yield sites trace the Pi summarizer boundary", () => {
     expect(traceData("before_compact.yields_to_pi_summarizer")).toMatchObject({
       reason: "compactionEngine_pi_default",
       model: null,
-      cooldownActive: false,
     });
     expect(yieldToasts(notifyCalls)).toHaveLength(0);
   });
@@ -245,80 +221,8 @@ describe("yield sites trace the Pi summarizer boundary", () => {
   });
 });
 
-describe("cooldown-aware yield warning", () => {
-  test("yield warns once when the session model is in a persisted cooldown window", () => {
-    armSessionModelCooldown();
-    const { pi, invoke, omRuntime, notifyCalls } = createMockPi({
-      compactionEngine: "pi-default",
-    });
-    registerBeforeCompactHook(pi, omRuntime);
-
-    expect(invoke(makeEvent(threeEntries()))).toBeUndefined();
-    expect(yieldToasts(notifyCalls)).toHaveLength(1);
-    expect(notifyCalls[0].level).toBe("warning");
-    expect(notifyCalls[0].msg).toContain("compaction yielded to Pi");
-    expect(notifyCalls[0].msg).toContain("prov/main-1");
-    expect(notifyCalls[0].msg).toContain("cooldown window");
-    expect(traceData("before_compact.yields_to_pi_summarizer")?.cooldownActive).toBe(true);
-  });
-
-  test("yield without a cooldown emits no toast", () => {
-    const { pi, invoke, omRuntime, notifyCalls } = createMockPi({
-      compactionEngine: "pi-default",
-    });
-    registerBeforeCompactHook(pi, omRuntime);
-
-    expect(invoke(makeEvent(threeEntries()))).toBeUndefined();
-    expect(notifyCalls).toHaveLength(0);
-  });
-
-  test("repeated yields in the same cooldown window warn once", () => {
-    armSessionModelCooldown();
-    const { pi, invoke, omRuntime, notifyCalls } = createMockPi({
-      compactionEngine: "pi-default",
-    });
-    registerBeforeCompactHook(pi, omRuntime);
-
-    invoke(makeEvent(threeEntries()));
-    invoke(makeEvent(threeEntries()));
-    expect(yieldToasts(notifyCalls)).toHaveLength(1);
-  });
-
-  test("a fresh cooldown window warns again", () => {
-    armSessionModelCooldown();
-    const { pi, invoke, omRuntime, notifyCalls } = createMockPi({
-      compactionEngine: "pi-default",
-    });
-    registerBeforeCompactHook(pi, omRuntime);
-
-    invoke(makeEvent(threeEntries()));
-    expect(yieldToasts(notifyCalls)).toHaveLength(1);
-
-    // Simulate a new window: rewrite the persisted entry with a later expiry.
-    const map = JSON.parse(readFileSync(cooldownFilePath(), "utf-8"));
-    map["prov/main-1"].until = new Date(Date.now() + 2 * 3_600_000).toISOString();
-    writeFileSync(cooldownFilePath(), `${JSON.stringify(map, null, 2)}\n`);
-
-    invoke(makeEvent(threeEntries()));
-    expect(yieldToasts(notifyCalls)).toHaveLength(2);
-  });
-
-  test("armed cooldown but no session model identity: no toast, no crash", () => {
-    armSessionModelCooldown();
-    const { pi, invoke, omRuntime, notifyCalls } = createMockPi(
-      { compactionEngine: "pi-default" },
-      NO_MODEL,
-    );
-    registerBeforeCompactHook(pi, omRuntime);
-
-    expect(invoke(makeEvent(threeEntries()))).toBeUndefined();
-    expect(yieldToasts(notifyCalls)).toHaveLength(0);
-  });
-});
-
 describe("cancel paths never yield to Pi's summarizer", () => {
   test("/blackhole cancels on too few live messages: no yield trace, no toast", () => {
-    armSessionModelCooldown();
     const { pi, invoke, omRuntime, notifyCalls } = createMockPi({
       compactionEngine: "pi-default",
       // pi-default tail: fewer than 2 live messages cancels (minimal compacts all).
@@ -335,7 +239,6 @@ describe("cancel paths never yield to Pi's summarizer", () => {
   });
 
   test("legacy manual-mode cancel: no yield trace, no toast", () => {
-    armSessionModelCooldown();
     const { pi, invoke, omRuntime, notifyCalls } = createMockPi({
       compaction: undefined,
       compactionEngine: undefined,

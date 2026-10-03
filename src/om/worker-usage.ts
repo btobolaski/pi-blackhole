@@ -3,10 +3,11 @@
  *
  * Captures provider-reported usage from assistant messages while a worker
  * stream runs and aggregates it per producing run and per stage invocation.
- * The snapshot is written to ledger entry data and the debug log only — worker
+ * The full message supplies Pi's cost record. The snapshot is diagnostic — worker
  * prompts never receive it.
  */
-import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
+import type { AgentEvent, AgentMessage } from "@earendil-works/pi-agent-core";
+import type { AssistantMessage, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { WorkerDiagnostics, WorkerUsage } from "./ledger/types.js";
 
 export type WorkerCallUsage = {
@@ -17,6 +18,8 @@ export type WorkerCallUsage = {
   durationMs: number;
   failed: boolean;
 };
+
+export type WorkerUsageCallback = (call: WorkerCallUsage, message: AssistantMessage) => void;
 
 export type UsageCaptureState = {
   sawTurnEndUsage: boolean;
@@ -57,25 +60,21 @@ export function assistantMessageUsage(message: unknown): WorkerCallUsage | undef
  * is the fallback for hosts that only emit the terminal transcript.
  */
 export function captureStreamEventUsage(
-  event: { type?: unknown; message?: unknown; messages?: unknown },
+  event: AgentEvent,
   state: UsageCaptureState,
-  onUsage: ((usage: WorkerCallUsage) => void) | undefined,
+  onUsage: WorkerUsageCallback | undefined,
 ): void {
   if (!onUsage) return;
-  if (event.type === "turn_end") {
-    const call = assistantMessageUsage(event.message);
+  const report = (message: AgentMessage) => {
+    if (message?.role !== "assistant") return;
+    const call = assistantMessageUsage(message);
     if (!call) return;
     state.sawTurnEndUsage = true;
-    onUsage(call);
-    return;
-  }
-  if (event.type !== "agent_end" || state.sawTurnEndUsage) return;
-  const messages = Array.isArray(event.messages) ? event.messages : [];
-  for (const message of messages) {
-    const call = assistantMessageUsage(message);
-    if (!call) continue;
-    state.sawTurnEndUsage = true;
-    onUsage(call);
+    onUsage(call, message);
+  };
+  if (event.type === "turn_end") report(event.message);
+  else if (event.type === "agent_end" && !state.sawTurnEndUsage) {
+    for (const message of event.messages ?? []) report(message);
   }
 }
 

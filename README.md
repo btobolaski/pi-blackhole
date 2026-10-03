@@ -2,7 +2,7 @@
 
 **Deterministic compaction + session-aware observational memory for [Pi](https://github.com/earendil-works/pi) — in one unified extension.**
 
-`/blackhole` replaces Pi's LLM-based `/compact` with an algorithmic structural summary — fast, and the compaction step itself is zero-cost. Three background workers (Observer, Reflector, Dropper) run as separate billed model calls to capture durable facts and decisions that survive across compactions. Per-worker model fallback chains with persisted cooldowns. Manual flush mode. One JSON file to configure it all.
+`/blackhole` replaces Pi's LLM-based `/compact` with an algorithmic structural summary — fast, and the compaction step itself is zero-cost. Three background workers (Observer, Reflector, Dropper) run as separate billed model calls to capture durable facts and decisions that survive across compactions. Per-worker model fallback chains. Manual flush mode. One JSON file to configure it all.
 
 > **Development note:** Active development is happening on `feat/checkpointed-compaction`, which will likely replace observational memory in a future release. For now, `main` continues to release the existing observational-memory implementation.
 
@@ -177,7 +177,7 @@ Defaults target ~128k context models and work out of the box — no tuning requi
 }
 ```
 
-Fallbacks (optional): each worker tries `stageModel → stageFallbacks → base model` (skipping cooled-down models), then stops. The session model is **not** used unless you opt in with `sessionFallback: true` — worker runs on the session model add cost and bust its prompt cache, so the safe default is to configure cheap worker models (above) and leave it off. See [`docs/CONFIG.md` → Model Configuration](docs/CONFIG.md#model-configuration).
+Fallbacks (optional): each worker tries `stageModel → stageFallbacks → base model` (skipping models that already failed in this stage), then stops. The session model is **not** used unless you opt in with `sessionFallback: true` — worker runs on the session model add cost and bust its prompt cache, so the safe default is to configure cheap worker models (above) and leave it off. See [`docs/CONFIG.md` → Model Configuration](docs/CONFIG.md#model-configuration).
 
 Config file: **`~/.pi/agent/pi-blackhole/pi-blackhole-config.json`**
 
@@ -222,7 +222,7 @@ Optional `observeOnShutdown` (default `false`) makes at most one observer reques
 
 Subagent sessions are detected automatically and run **no OM workers or OM injection** by default (`subagentMemory: "off"`); compaction is unaffected. Set `subagentMemory: "inherit"` (or `PI_BLACKHOLE_SUBAGENT_MEMORY=inherit`) to let children follow the main session's `memory` value. Detection is best-effort and fails open to "main session"; a manually resumed session is treated as main unless a known child signal is present, and unsupported runners can add env markers via `PI_BLACKHOLE_SUBAGENT_MARKERS`. See [`docs/CONFIG.md` → subagentMemory](docs/CONFIG.md#subagentmemory).
 
-If any stage fails (model error, rate limit, timeout), remaining stages are skipped and the full pipeline retries on the next `agent_start` or `turn_end`. A 30-second retry gate prevents hammering failing APIs. Within each stage, the runtime tries all configured fallback models before giving up — each failed model is cooled down and skipped in subsequent attempts.
+If any stage fails (model error, rate limit, timeout), remaining stages are skipped and the full pipeline retries on the next `agent_start` or `turn_end`. A 30-second retry gate prevents hammering failing APIs. Within each stage, the runtime tries all configured fallback models before giving up — each failed model is skipped for the rest of that stage. The next stage or run can try it again.
 
 ---
 
@@ -297,7 +297,7 @@ Use `recall` with an id to retrieve original context.
 | Background memory workers                   | ✓            | —      | ✓             | —          |
 | Searchable history after compaction         | ✓            | ✓      | partial       | —          |
 | Per-worker model config                     | ✓            | —      | —             | —          |
-| Fallback model chains + persisted cooldowns | ✓            | —      | —             | —          |
+| Fallback model chains | ✓            | —      | —             | —          |
 | Manual flush mode (`compaction: "manual"`)  | ✓            | —      | —             | —          |
 | Memory toggle (`/blackhole om-off`)         | ✓            | —      | —             | —          |
 | Unified single-file config                  | ✓            | —      | —             | —          |
@@ -344,7 +344,7 @@ rm -rf ~/.pi/agent/pi-blackhole
 What blackhole adds and reworks on top:
 
 - **Unified configuration** — one JSON file, not two.
-- **Per-worker model fallback chains** with persisted cooldowns that survive Pi restarts.
+- **Per-worker model fallback chains** with stage-local failures.
 - **Manual flush mode** — `compaction: "manual"` saves observations to per-session disk buffers.
 - **Conflict resolution** — OM hooks into vcc's compaction, not Pi's default.
 - **Memory toggle** (`/blackhole om-off` / `/blackhole om-on`) — disable the memory layer without uninstalling.

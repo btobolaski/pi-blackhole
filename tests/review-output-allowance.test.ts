@@ -2,9 +2,7 @@
  * Review follow-ups: output-allowance floor + length-cut size-miss routing.
  *
  * A generation cut at `stopReason: "length"` on an input the preflight
- * accepted blames the output allowance, not the model: the stage must
- * size-skip (no persisted cooldown) with shrink-to-fit left open, so the run
- * degrades instead of sidelining a healthy model for an hour.
+ * accepted blames the output allowance, not the model. The stage keeps shrink-to-fit available for a smaller input.
  *
  * Written FIRST against untouched code (red), then the fixes land (green).
  */
@@ -18,19 +16,6 @@ const testDir = join(tmpdir(), `pi-blackhole-review-output-${Date.now()}`);
 vi.mock("@earendil-works/pi-coding-agent", async (importOriginal) => {
   const actual = (await importOriginal()) as Record<string, unknown>;
   return { ...actual, getAgentDir: () => testDir };
-});
-
-const recordCooldownSpy = vi.hoisted(() => vi.fn());
-
-vi.mock("../src/om/cooldown.js", async (importOriginal) => {
-  const actual = (await importOriginal()) as Record<string, unknown>;
-  return {
-    ...actual,
-    recordCooldown: (...args: unknown[]) => {
-      recordCooldownSpy(...args);
-      return (actual.recordCooldown as (...a: unknown[]) => unknown)(...args);
-    },
-  };
 });
 
 import type { ConsolidationCtx } from "../src/om/consolidation.js";
@@ -134,7 +119,6 @@ beforeEach(() => {
   runReflectorSpy.mockReset();
   runDropperSpy.mockReset();
   runObserverSpy.mockResolvedValue(emptyObserverResult());
-  recordCooldownSpy.mockClear();
 });
 
 afterEach(() => {
@@ -142,15 +126,13 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("length-cut candidate degrades via size-skip, not cooldown", () => {
-  test("observer shrinks after a length cut instead of cooling the model", async () => {
+describe("length-cut candidate can shrink to fit", () => {
+  test("observer shrinks after a length cut", async () => {
     const entries = [
       rawMessage("m0", textForTokens(20_000, "OUT-A")),
       rawMessage("m1", textForTokens(20_000, "OUT-B")),
     ];
     const runtime = observerRuntime(100, 1_000_000);
-    // No cooldownHours: a persisted cooldown would prove the model treated as
-    // defective. The candidate fits the full chunk, so the preflight admits it.
     runtime.config.observerModel = { provider: "test-out", id: "out-m" };
     // Full two-entry chunks get cut; single-entry remainders succeed.
     runObserverSpy.mockImplementation(async (args: any) => {
@@ -169,14 +151,13 @@ describe("length-cut candidate degrades via size-skip, not cooldown", () => {
       makeModelResolver(runtime, ctx, generation),
     );
 
-    // Degrade (shrink + drain to full coverage), never cool a healthy model.
+    // Shrink and drain to reach full coverage.
     expect(outcome).toBe("continue");
     expect(runObserverSpy.mock.calls.length).toBeGreaterThan(1);
     expect(runtime.getCursor("observer")?.entryId).toBe("m1");
-    expect(recordCooldownSpy).not.toHaveBeenCalled();
   });
 
-  test("reflector batches after a length cut instead of cooling the model", async () => {
+  test("reflector batches after a length cut", async () => {
     const observations: TestObservation[] = [
       observation("aaaaaaaaaaaa", { content: "small one" }),
       observation("bbbbbbbbbbbb", { content: "small two" }),
@@ -214,10 +195,9 @@ describe("length-cut candidate degrades via size-skip, not cooldown", () => {
 
     expect(outcome.outcome).toBe("continue");
     expect(runReflectorSpy.mock.calls.length).toBeGreaterThan(1);
-    expect(recordCooldownSpy).not.toHaveBeenCalled();
   });
 
-  test("dropper batches after a length cut instead of cooling the model", async () => {
+  test("dropper batches after a length cut", async () => {
     const observations: TestObservation[] = [
       observation("aaaaaaaaaaaa", { content: "small one", tokenCount: 50_000 }),
       observation("bbbbbbbbbbbb", { content: "small two", tokenCount: 50_000 }),
@@ -249,6 +229,5 @@ describe("length-cut candidate degrades via size-skip, not cooldown", () => {
 
     expect(outcome).toBe("continue");
     expect(runDropperSpy.mock.calls.length).toBeGreaterThan(1);
-    expect(recordCooldownSpy).not.toHaveBeenCalled();
   });
 });

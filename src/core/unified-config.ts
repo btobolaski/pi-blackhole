@@ -3,7 +3,7 @@
  *
  * Created by pi-vcc-om.
  * Reads ~/.pi/agent/pi-blackhole/pi-blackhole-config.json with legacy fallback support.
- * Model configs support cooldownHours and fallbackModel arrays.
+ * Model configs support fallbackModel arrays.
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -65,19 +65,11 @@ export function configPath(): string {
 export interface OmModelConfig {
   /** Provider name. Optional to allow thinking-only modifiers
    *  (`{ thinking: "low" }`) that track the session model via sessionFallback.
-   *  `contextWindow` requires provider+id. `cooldownHours` also applies to
-   *  the resolved session-fallback model when set on a stage entry. */
+   *  `contextWindow` requires provider+id. */
   provider?: string;
   /** Model ID. Optional — see `provider`. */
   id?: string;
   thinking?: ModelThinkingLevel;
-  /** Cooldown duration in hours after a rate-limit/config/unknown error.
-   *  Defaults to 1 hour when omitted. `0` disables every persisted cooldown. */
-  cooldownHours?: number;
-  /** Cooldown duration in minutes after a transient network/overload/5xx
-   *  failure. Defaults to 5 minutes when omitted; `0` keeps transient
-   *  failures in-cycle only. Ignored when `cooldownHours` is `0`. */
-  cooldownMinutesTransient?: number;
   /** Context window override for this model. Inherits from Pi's model registry when unset. */
   contextWindow?: number;
 }
@@ -461,9 +453,8 @@ function positiveInt(v: unknown): number | undefined {
   return Number.isInteger(v) && typeof v === "number" && v > 0 ? v : undefined;
 }
 
-/** Like positiveInt but allows 0. Used for cooldownHours where 0 means "disabled". */
-function nonNegativeInt(v: unknown): number | undefined {
-  return Number.isInteger(v) && typeof v === "number" && v >= 0 ? v : undefined;
+function nonNegativeInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : undefined;
 }
 
 function parseModel(v: unknown): OmModelConfig | undefined {
@@ -477,10 +468,6 @@ function parseModel(v: unknown): OmModelConfig | undefined {
   if (!provider && !id) {
     if (!thinkingValid) return undefined;
     const model: OmModelConfig = { thinking: v.thinking as ModelThinkingLevel };
-    const cooldown = nonNegativeInt(v.cooldownHours);
-    if (cooldown !== undefined) model.cooldownHours = cooldown;
-    const transient = nonNegativeInt(v.cooldownMinutesTransient);
-    if (transient !== undefined) model.cooldownMinutesTransient = transient;
     const ctxWindow = positiveInt(v.contextWindow);
     if (ctxWindow !== undefined) model.contextWindow = ctxWindow;
     return model;
@@ -488,10 +475,6 @@ function parseModel(v: unknown): OmModelConfig | undefined {
   if (!provider || !id) return undefined;
   const model: OmModelConfig = { provider, id };
   if (isThinkingLevel(v.thinking)) model.thinking = v.thinking;
-  const cooldown = nonNegativeInt(v.cooldownHours);
-  if (cooldown !== undefined) model.cooldownHours = cooldown;
-  const transient = nonNegativeInt(v.cooldownMinutesTransient);
-  if (transient !== undefined) model.cooldownMinutesTransient = transient;
   const ctxWindow = positiveInt(v.contextWindow);
   if (ctxWindow !== undefined) model.contextWindow = ctxWindow;
   return model;

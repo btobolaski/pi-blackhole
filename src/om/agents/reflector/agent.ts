@@ -8,8 +8,7 @@
  * the reflector cursor over observations that were never crystallized. The
  * same guard covers a run the agent turn cap cut off mid-review. A trailing
  * failure after a kept close is returned as `errorAfterClose` (mirroring the
- * observer) so the stage can cool a deterministically broken model instead of
- * only debug-logging it.
+ * observer) so the stage can keep the reflections and warn about the failure.
  */
 import { agentLoop, type AgentLoopConfig, type AgentTool } from "@earendil-works/pi-agent-core";
 import type { CacheRetention, Message, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
@@ -52,7 +51,7 @@ import {
 import {
   captureStreamEventUsage,
   type UsageCaptureState,
-  type WorkerCallUsage,
+  type WorkerUsageCallback,
 } from "../../worker-usage.js";
 
 interface RunReflectorArgs {
@@ -110,8 +109,8 @@ interface RunReflectorArgs {
    * support.
    */
   cacheRetention?: CacheRetention;
-  /** Provider usage callback for each assistant call in this run. Diagnostics only. */
-  onUsage?: (usage: WorkerCallUsage) => void;
+  /** Report diagnostic counts and native usage for each assistant call. */
+  onUsage?: WorkerUsageCallback;
 }
 
 function joinOrEmpty(items: string[]): string {
@@ -404,9 +403,8 @@ export async function runReflector(args: RunReflectorArgs): Promise<ReflectorRes
   }
 
   // The cap ended the run before the model closed the review. Throwing keeps
-  // the cursor where it is; the message names no status code, because this is a
-  // config limit rather than a provider failure and must not cool a session
-  // model as deterministic. This check runs BEFORE the completion check below:
+  // the cursor where it is. The stage handles a turn cap as an input limit.
+  // Check it before the completion check below:
   // a length cut can land on the same turn the cap fires (turn-cap.ts only
   // exempts error/aborted turns), and the stage's session-model break-glass
   // keys on turnCapExhausted. A provider `error` is carved out: it keeps its
@@ -452,7 +450,7 @@ export async function runReflector(args: RunReflectorArgs): Promise<ReflectorRes
 
   // A kept close is a kept result with a surfaced failure: return the trailing
   // error alongside the reflections so the stage can classify it with the same
-  // framing the throw path uses and cool a deterministically broken model. A
+  // framing as the throw path. A
   // cap firing before anything was recorded is still an empty success (the
   // stage advances the cursor as "empty"); with recordings but no close the
   // run throws above.

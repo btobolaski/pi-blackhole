@@ -9,8 +9,8 @@
  * aborts — wedging even future normal-size cycles instead of degrading.
  *
  * Harness mirrors tests/observer-coverage.test.ts: real Runtime, real stage,
- * module-mocked worker. getAgentDir is mocked to tmp so the (old) persisted
- * cooldown writes land in isolation; every test uses a unique model id.
+ * module-mocked worker. getAgentDir is mocked to isolate test state; every test
+ * uses a unique model id.
  */
 import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -24,8 +24,6 @@ vi.mock("@earendil-works/pi-coding-agent", async (importOriginal) => {
   return { ...actual, getAgentDir: () => testDir };
 });
 
-const recordCooldownSpy = vi.hoisted(() => vi.fn());
-
 const debugEvents = vi.hoisted(() => [] as Array<{ event: string; data: any }>);
 
 vi.mock("../src/om/debug-log.js", async (importOriginal) => {
@@ -34,17 +32,6 @@ vi.mock("../src/om/debug-log.js", async (importOriginal) => {
     ...actual,
     debugLog: (event: string, data: Record<string, unknown> = {}) => {
       debugEvents.push({ event, data });
-    },
-  };
-});
-
-vi.mock("../src/om/cooldown.js", async (importOriginal) => {
-  const actual = (await importOriginal()) as Record<string, unknown>;
-  return {
-    ...actual,
-    recordCooldown: (...args: unknown[]) => {
-      recordCooldownSpy(...args);
-      return (actual.recordCooldown as (...a: unknown[]) => unknown)(...args);
     },
   };
 });
@@ -124,7 +111,6 @@ beforeEach(() => {
   mkdirSync(testDir, { recursive: true });
   runObserverSpy.mockReset();
   runObserverSpy.mockResolvedValue(emptyResult());
-  recordCooldownSpy.mockClear();
   debugEvents.length = 0;
 });
 
@@ -215,8 +201,7 @@ describe("observer shrink-to-fit", () => {
       resolveModel,
     );
 
-    // Old behavior: every attempt fails the preflight, the model is
-    // persistently cooled, the stage aborts with the cursor unmoved.
+    // Old behavior: every attempt fails the preflight, so the stage aborts with the cursor unmoved.
     expect(outcome).toBe("continue");
     expect(runObserverSpy).toHaveBeenCalledTimes(3);
     const seen = runObserverSpy.mock.calls.map((call) => call[0].allowedSourceEntryIds);
@@ -230,19 +215,16 @@ describe("observer shrink-to-fit", () => {
     );
   });
 
-  test("a size mismatch cools nothing: the model is offered again next cycle", async () => {
+  test("does not call a model when even the smallest input cannot fit", async () => {
     const entries = [rawMessage("s0", textForTokens(25_000, "MID"))];
     const runtime = makeRuntime(100, 1_000_000);
 
     // 25k chunk against a 30k window with the default 32k output allowance:
-    // nothing this model can do fits, so the stage must abort — but a
-    // too-small window is not a broken model, and cooling it for an hour
-    // would wedge every later cycle too.
+    // nothing this model can do fits, so the stage must abort.
     const outcome = await runStage(runtime, entries, testModel("test-shr", "nocool-m", 30_000));
 
     expect(outcome).toBe("abort");
     expect(runObserverSpy).not.toHaveBeenCalled();
-    expect(recordCooldownSpy).not.toHaveBeenCalled();
   });
 
   test("a many-small-entries backlog shrinks to a serialized-fitting chunk and drains", async () => {
@@ -327,7 +309,7 @@ describe("observer shrink-to-fit", () => {
     // The input budget lands between the flat chars/4 price (~313) and the
     // CJK-aware price (~1213) of the same 1200-char chunk, net of static
     // overhead + turn headroom: the old estimator admits a prompt that
-    // overflows, the CJK-aware one skips it without cooling the model.
+    // overflows, the CJK-aware one skips it.
     const contextWindow =
       staticTokens + WORKER_TURN_HEADROOM_TOKENS + maxTokens + WORKER_SAFETY_MARGIN_TOKENS + 760;
     const entries = [rawMessage("c0", "中".repeat(1200))];
@@ -352,7 +334,6 @@ describe("observer shrink-to-fit", () => {
 
     expect(outcome).toBe("abort");
     expect(runObserverSpy).not.toHaveBeenCalled();
-    expect(recordCooldownSpy).not.toHaveBeenCalled();
     // A single entry the largest window cannot hold aborts every cycle with
     // the cursor unmoved — surfaced as a diagnostic, not silent.
     expect(debugEvents.some((entry) => entry.event === "observer.shrink_single_oversized")).toBe(

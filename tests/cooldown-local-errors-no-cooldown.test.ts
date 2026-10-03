@@ -1,10 +1,10 @@
-/** Real pipeline, resolver and disk persistence; only workers and host directory are faked. */
+/** Real pipeline and resolver; only workers and host directory are faked. */
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Runtime } from "../src/om/runtime.js";
-import { makeModelResolver, runConsolidationPipeline } from "../src/om/consolidation.js";
+import { runConsolidationPipeline } from "../src/om/consolidation.js";
 import { createExtensionApiDouble } from "./fixtures/pi-extension-api.js";
 import { observation, observationsRecordedEntry, rawMessage } from "./fixtures/session.js";
 
@@ -22,14 +22,8 @@ vi.mock("../src/om/agents/reflector/agent.js", () => ({ runReflector: workers.re
 vi.mock("../src/om/agents/dropper/agent.js", () => ({ runDropper: workers.dropper }));
 
 type Stage = "observer" | "reflector" | "dropper";
-type Entry = { until: string; reason: string; stage: Stage };
 const identity = { provider: "probe", id: "compactor" };
 const key = "probe/compactor";
-const now = new Date("2026-10-16T00:00:00.000Z");
-function cooldowns(): Record<string, Entry> {
-  const file = join(host.dir, "pi-blackhole/pi-blackhole-cooldown.json");
-  return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
-}
 function fixture(stage: Stage = "observer", contextWindow = 1_000_000) {
   const runtime = new Runtime(host.dir);
   runtime.configLoaded = true;
@@ -74,9 +68,9 @@ function fixture(stage: Stage = "observer", contextWindow = 1_000_000) {
       hasConfiguredAuth: () => true,
       getApiKeyAndHeaders: async () => ({ ok: true as const, apiKey: "fake-probe-key" }),
     },
-    sessionManager: { getBranch: () => entries, getSessionId: () => "cooldown-probe" },
+    sessionManager: { getBranch: () => entries, getSessionId: () => "failure-probe" },
   };
-  const generation = runtime.captureGeneration("cooldown-probe");
+  const generation = runtime.captureGeneration("failure-probe");
   return {
     runtime,
     ctx,
@@ -86,9 +80,7 @@ function fixture(stage: Stage = "observer", contextWindow = 1_000_000) {
 }
 
 beforeEach(() => {
-  host.dir = mkdtempSync(join(tmpdir(), "blackhole-cooldown-probe-"));
-  vi.useFakeTimers({ toFake: ["Date"] });
-  vi.setSystemTime(now);
+  host.dir = mkdtempSync(join(tmpdir(), "blackhole-failure-probe-"));
   workers.observer.mockReset().mockResolvedValue({
     observations: [],
     emptyReason: { kind: "no_new_content" },
@@ -98,87 +90,30 @@ beforeEach(() => {
   workers.dropper.mockReset().mockResolvedValue([]);
 });
 afterEach(() => {
-  vi.useRealTimers();
   rmSync(host.dir, { recursive: true, force: true });
   host.dir = "";
 });
 
-describe("local failure cooldown isolation", () => {
+describe("local worker failures", () => {
   test.each(["observer", "reflector", "dropper"] as const)(
-    "%s active-generation abort skips without cooling",
+    "%s active-generation abort skips the failed model",
     async (stage) => {
       const f = fixture(stage);
       workers[stage].mockRejectedValue(new DOMException("The operation was aborted", "AbortError"));
       await f.run();
       expect(workers[stage]).toHaveBeenCalledOnce();
-      expect(cooldowns()).toEqual({});
       expect(f.runtime.failedInCycle.has(key)).toBe(true);
     },
   );
-  test.each([
-    new Error(
-      "Observer API error: Cannot find module '/fake/pi-ai/dist/api/openai-completions.js' imported from /fake/pi-ai/dist/api/openai-completions.lazy.js",
-    ),
-    Object.assign(new Error("Missing dependency"), { code: "ERR_MODULE_NOT_FOUND" }),
-    new TypeError("Cannot read properties of undefined (reading 'status')"),
-    new ReferenceError("timeout is not defined"),
-    new SyntaxError("Unexpected token in local parser"),
-  ])("runtime excludes local errors: %s", (error) => {
+  test("stale generations do not mark the model as failed", async () => {
     const f = fixture();
-    f.runtime.recordRetryableError(identity, error, "observer");
-    expect(cooldowns()).toEqual({});
-    expect(f.runtime.failedInCycle.has(key)).toBe(true);
-  });
-  test("a later stage can resolve an identity whose earlier request was aborted", async () => {
-    const f = fixture();
-    workers.observer.mockRejectedValue(new DOMException("The operation was aborted", "AbortError"));
-    await f.run();
-    expect(workers.observer).toHaveBeenCalledOnce();
-    f.runtime.failedInCycle.clear();
-    expect(await makeModelResolver(f.runtime, f.ctx, f.generation)("dropper")).toBeDefined();
-  });
-  test.each([
-    [new Error("HTTP 401 Unauthorized"), "2026-10-16T01:00:00.000Z"],
-    [new Error("HTTP 404 model not found"), "2026-10-16T01:00:00.000Z"],
-    [new Error("HTTP 503 Service Unavailable"), "2026-10-16T00:05:00.000Z"],
-    [new Error("ECONNRESET"), "2026-10-16T00:05:00.000Z"],
-    [new TypeError("fetch failed"), "2026-10-16T00:05:00.000Z"],
-    [new Error("request timeout"), "2026-10-16T00:05:00.000Z"],
-    [
-      new Error("Reflector API error: Cannot read properties of undefined (reading 'status')"),
-      "2026-10-16T01:00:00.000Z",
-    ],
-    [new Error("Dropper API error: timeout is not defined"), "2026-10-16T00:05:00.000Z"],
-    [new TypeError("terminated"), "2026-10-16T00:05:00.000Z"],
-    [
-      Object.assign(new TypeError("body read failed"), { cause: { code: "UND_ERR_BODY_TIMEOUT" } }),
-      "2026-10-16T00:05:00.000Z",
-    ],
-  ])("provider failures still cool with the cause-specific duration: %s", (error, until) => {
-    const f = fixture();
-    f.runtime.recordRetryableError(identity, error, "observer");
-    expect(cooldowns()[key]?.until).toBe(until);
-  });
-  test("stale generations never reach the cooldown writer", async () => {
-    const f = fixture();
-    const write = vi.spyOn(f.runtime, "recordRetryableError");
+    const skip = vi.spyOn(f.runtime, "skipFailedForCycle");
     workers.observer.mockImplementation(async () => {
       f.runtime.dispose();
       throw new DOMException("The operation was aborted", "AbortError");
     });
     await f.run();
     expect(workers.observer).toHaveBeenCalledOnce();
-    expect(write).not.toHaveBeenCalled();
-    expect(cooldowns()).toEqual({});
-  });
-  test("local error mentioning HTTP 401 does not cool the session model", () => {
-    const f = fixture();
-    f.runtime.recordDeterministicError(
-      identity,
-      new TypeError("Cannot read properties of undefined: HTTP 401"),
-      "observer",
-    );
-    expect(cooldowns()).toEqual({});
-    expect(f.runtime.failedInCycle.has(key)).toBe(true);
+    expect(skip).not.toHaveBeenCalled();
   });
 });

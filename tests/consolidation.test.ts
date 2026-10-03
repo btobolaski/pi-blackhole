@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, test, expect, vi } from "vitest";
-import { existsSync, rmSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Runtime } from "../src/om/runtime.js";
@@ -34,7 +34,6 @@ import { WorkerStreamError } from "../src/om/retryable-error.js";
 
 /** Cursor round trips write real pending files, so redirect the agent dir. */
 const cursorTestDir = join(tmpdir(), `pi-blackhole-consolidation-cursors-${Date.now()}`);
-const cooldownFile = join(cursorTestDir, "pi-blackhole", "pi-blackhole-cooldown.json");
 vi.mock("@earendil-works/pi-coding-agent", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@earendil-works/pi-coding-agent")>();
   return { ...actual, getAgentDir: () => cursorTestDir };
@@ -972,6 +971,51 @@ afterEach(() => {
   rmSync(cursorTestDir, { recursive: true, force: true });
 });
 
+test("each worker stage can reuse a primary model that failed in the prior stage", async () => {
+  const primary = { provider: "test", id: "primary" };
+  const fallback = { provider: "test", id: "fallback" };
+  const fixture = makePipelineFixture({
+    observeAfterTokens: 100,
+    useRuntimeModelResolver: true,
+    entries: [rawMessage("source-1", "x".repeat(40_000))],
+    modelRegistry: {
+      find: (provider: string, id: string) => ({ provider, id, contextWindow: 1_000_000 }),
+      getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "test" }),
+      hasConfiguredAuth: () => true,
+    },
+  });
+  Object.assign(fixture.runtime.config, {
+    observerModel: primary,
+    observerFallbackModels: [fallback],
+    reflectorModel: primary,
+    reflectorFallbackModels: [fallback],
+    reflectAfterTokens: 10,
+    dropperModel: primary,
+    observationsPoolMaxTokens: 1_000,
+    dropperPoolFullnessThreshold: 0.1,
+  });
+  agents.runObserver.mockRejectedValueOnce(new Error("HTTP 503 Service Unavailable"));
+  agents.runObserver.mockResolvedValueOnce({
+    observations: [observation("aaaaaaaaaaaa", { tokenCount: 200 })],
+    coverageComplete: true,
+  });
+
+  agents.runReflector.mockRejectedValueOnce(new Error("HTTP 503 Service Unavailable"));
+  agents.runDropper.mockResolvedValue([]);
+
+  await fixture.run();
+
+  expect({
+    observer: agents.runObserver.mock.calls.map(([input]) => input.model?.id),
+    reflector: agents.runReflector.mock.calls.map(([input]) => input.model?.id),
+    dropper: agents.runDropper.mock.calls.map(([input]) => input.model?.id),
+  }).toEqual({
+    observer: ["primary", "fallback"],
+    reflector: ["primary", "fallback"],
+    dropper: ["primary"],
+  });
+});
+
 describe("worker attempt hard timeout", () => {
   test("observer falls through to the next model after the deadline", async () => {
     vi.useFakeTimers();
@@ -985,9 +1029,8 @@ describe("worker attempt hard timeout", () => {
       },
     });
     fixture.runtime.config.workerAttemptTimeoutMs = 100;
-    // cooldownHours: 0 tracks the stalled primary in-memory for this stage
-    // only (no cooldown-file writes); the real resolver then skips it.
-    fixture.runtime.config.observerModel = { provider: "test", id: "stalled", cooldownHours: 0 };
+    // The real resolver skips the stalled primary for this stage.
+    fixture.runtime.config.observerModel = { provider: "test", id: "stalled" };
     fixture.runtime.config.observerFallbackModels = [{ provider: "test", id: "fallback" }];
     agents.runObserver
       .mockImplementationOnce((input) => {
@@ -1043,7 +1086,6 @@ describe("worker attempt hard timeout", () => {
     fixture.runtime.config.observerModel = {
       provider: "test",
       id: "stalled",
-      cooldownHours: 0,
     };
     agents.runObserver
       .mockImplementationOnce((input) => {
@@ -1096,6 +1138,24 @@ describe("worker attempt hard timeout", () => {
     expect(resolveModel).toHaveBeenCalledOnce();
   });
 
+  test("an unavailable session fallback is not retried in the same stage", async () => {
+    const fixture = makePipelineFixture({
+      observeAfterTokens: 100,
+      useRuntimeModelResolver: true,
+      sessionModel: { provider: "test", id: "session-model", contextWindow: 1_000_000 },
+      modelRegistry: {
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "test" }),
+        hasConfiguredAuth: () => true,
+      },
+    });
+    agents.runObserver.mockRejectedValue(new Error("HTTP 503 Service Unavailable"));
+    fixture.entries.push(rawMessage("source-1", "x".repeat(40_000)));
+
+    await fixture.run();
+
+    expect(agents.runObserver).toHaveBeenCalledTimes(1);
+  });
+
   test("a timed-out session model is not retried within the same stage", async () => {
     vi.useFakeTimers();
     const fixture = makePipelineFixture({
@@ -1144,10 +1204,10 @@ describe("worker attempt hard timeout", () => {
     });
     fixture.runtime.config.workerAttemptTimeoutMs = 100;
     // Configured candidate shares provider/id with the session model. Its
-    // timeout is tracked in-cycle (cooldownHours: 0); without the fix the
+    // timeout is tracked in-cycle; without the fix the
     // resolver's session fallback returned the identical stalled model and
     // findCandidateConfig matched the configured entry — ten retries.
-    fixture.runtime.config.observerModel = { provider: "test", id: "stalled", cooldownHours: 0 };
+    fixture.runtime.config.observerModel = { provider: "test", id: "stalled" };
     fixture.runtime.config.observerFallbackModels = [];
     agents.runObserver.mockImplementation((input) => {
       const signal = input.signal;
@@ -1260,27 +1320,19 @@ describe("observer error after a kept close", () => {
       entries: [rawMessage("big-1", "x".repeat(40_000))],
       notify: (message, level) => notices.push({ message, level }),
     });
-    const retryable = vi
-      .spyOn(fixture.runtime, "recordRetryableError")
-      .mockImplementation(() => {});
     agents.runObserver.mockResolvedValue({
       observations: [observation("aaaaaaaaaaaa", { sourceEntryIds: ["big-1"] })],
       errorAfterClose,
     });
-    return { fixture, notices, retryable };
+    return { fixture, notices };
   }
 
-  test("a deterministic error keeps the chunk and cools the model down", async () => {
-    const { fixture, notices, retryable } = keptCloseFixture("HTTP 401 Unauthorized");
+  test("a deterministic error keeps the chunk and reports the failure", async () => {
+    const { fixture, notices } = keptCloseFixture("HTTP 401 Unauthorized");
 
     await fixture.run();
 
     expect(fixture.runtime.getCursor("observer")).toEqual({ entryId: "big-1", state: "recorded" });
-    expect(retryable).toHaveBeenCalledWith(
-      { provider: "test", id: "model" },
-      expect.objectContaining({ message: "Observer API error: HTTP 401 Unauthorized" }),
-      "observer",
-    );
     expect(notices).toContainEqual({
       message: expect.stringContaining("later turn failed (deterministic error"),
       level: "warning",
@@ -1289,23 +1341,22 @@ describe("observer error after a kept close", () => {
   });
 
   test("a bare status code is classified like the throw path", async () => {
-    const { fixture, retryable } = keptCloseFixture("401");
+    const { fixture, notices } = keptCloseFixture("401");
 
     await fixture.run();
 
-    expect(retryable).toHaveBeenCalledWith(
-      { provider: "test", id: "model" },
-      expect.objectContaining({ message: "Observer API error: 401" }),
-      "observer",
-    );
+    expect(notices).toContainEqual({
+      message: expect.stringContaining("later turn failed (deterministic error"),
+      level: "warning",
+    });
+
   });
 
   test("a bare retryable code is not treated as deterministic", async () => {
-    const { fixture, notices, retryable } = keptCloseFixture("429");
+    const { fixture, notices } = keptCloseFixture("429");
 
     await fixture.run();
 
-    expect(retryable).not.toHaveBeenCalled();
     expect(notices).toContainEqual({
       message: expect.stringContaining("later turn failed (transient error"),
       level: "warning",
@@ -1313,102 +1364,42 @@ describe("observer error after a kept close", () => {
   });
 
   test("a status-shaped token count is not treated as a status code", async () => {
-    const { fixture, notices, retryable } = keptCloseFixture("processed 401 rows");
+    const { fixture, notices } = keptCloseFixture("processed 401 rows");
 
     await fixture.run();
 
-    expect(retryable).not.toHaveBeenCalled();
     expect(notices).toContainEqual({
       message: expect.stringContaining("later turn failed (transient error"),
       level: "warning",
     });
   });
 
-  test("a deterministic error on the session model cools that model down", async () => {
-    const { fixture, notices, retryable } = keptCloseFixture("HTTP 401 Unauthorized");
-    const sessionModel = { provider: "test", id: "session", contextWindow: 1_000_000 };
-    fixture.runtime.resolveModel = async () => ({
-      ok: true as const,
-      source: "session" as const,
-      model: sessionModel,
-      apiKey: "test",
-    });
-    const deterministic = vi
-      .spyOn(fixture.runtime, "recordDeterministicError")
-      .mockImplementation(() => {});
+  test.each([
+    ["session", "HTTP 401 Unauthorized"],
+    ["session", "HTTP 503 Service Unavailable"],
+    ["candidate", "HTTP 401 Unauthorized"],
+    ["candidate", "HTTP 503 Service Unavailable"],
+  ] as const)("skips the %s model for the stage after a kept close (%s)", async (source, error) => {
+    const { fixture } = keptCloseFixture(error);
+    const candidateConfig = { provider: "test", id: "primary" };
+    const model = { ...candidateConfig, contextWindow: 1_000_000 };
+    fixture.runtime.resolveModel = async () =>
+      source === "session"
+        ? { ok: true, source, model, apiKey: "test" }
+        : { ok: true, source, model, candidateConfig, apiKey: "test" };
+
+    const skip = vi.spyOn(fixture.runtime, "skipFailedForCycle");
+    await fixture.run();
+
+    expect(skip).toHaveBeenCalledExactlyOnceWith(source === "session" ? model : candidateConfig);
+  });
+
+  test("a transient error keeps the chunk and warns", async () => {
+    const { fixture, notices } = keptCloseFixture("Stream connection severed");
 
     await fixture.run();
 
     expect(fixture.runtime.getCursor("observer")).toEqual({ entryId: "big-1", state: "recorded" });
-    expect(retryable).toHaveBeenCalledWith(undefined, expect.any(Error), "observer");
-    expect(deterministic).toHaveBeenCalledWith(
-      sessionModel,
-      expect.objectContaining({ message: "Observer API error: HTTP 401 Unauthorized" }),
-      "observer",
-      undefined,
-    );
-    expect(notices).toContainEqual({
-      message: expect.stringContaining("model cooled down; details in cooldown log"),
-      level: "warning",
-    });
-  });
-
-  test("thinking-only cooldownHours: 0 reports no cooldown for a kept session close", async () => {
-    const { fixture, notices } = keptCloseFixture("HTTP 401 Unauthorized");
-    const sessionModel = { provider: "test", id: "session", contextWindow: 1_000_000 };
-    const stageModel = { thinking: "low" as const, cooldownHours: 0 };
-    fixture.runtime.config.observerModel = stageModel;
-    fixture.runtime.resolveModel = async () => ({
-      ok: true as const,
-      source: "session" as const,
-      model: sessionModel,
-      apiKey: "test",
-    });
-    const deterministic = vi.spyOn(fixture.runtime, "recordDeterministicError");
-
-    await fixture.run();
-
-    expect(deterministic).toHaveBeenCalledWith(
-      sessionModel,
-      expect.objectContaining({ message: "Observer API error: HTTP 401 Unauthorized" }),
-      "observer",
-      stageModel,
-    );
-    expect(notices).toContainEqual({
-      message: expect.stringContaining("deterministic error; no cooldown recorded"),
-      level: "warning",
-    });
-    expect(notices.some((notice) => notice.message.includes("details in cooldown log"))).toBe(
-      false,
-    );
-    expect(existsSync(cooldownFile)).toBe(false);
-  });
-
-  test("a session model with no coolable identity does not claim a cooldown log entry", async () => {
-    const { fixture, notices } = keptCloseFixture("HTTP 401 Unauthorized");
-    fixture.runtime.resolveModel = async () => ({
-      ok: true as const,
-      source: "session" as const,
-      model: { contextWindow: 1_000_000 },
-      apiKey: "test",
-    });
-
-    await fixture.run();
-
-    expect(notices).toContainEqual({
-      message: expect.stringContaining("no cooldown recorded"),
-      level: "warning",
-    });
-    expect(notices.some((n) => n.message.includes("details in cooldown log"))).toBe(false);
-  });
-
-  test("a transient error keeps the chunk and only warns", async () => {
-    const { fixture, notices, retryable } = keptCloseFixture("Stream connection severed");
-
-    await fixture.run();
-
-    expect(fixture.runtime.getCursor("observer")).toEqual({ entryId: "big-1", state: "recorded" });
-    expect(retryable).not.toHaveBeenCalled();
     expect(notices).toContainEqual({
       message: expect.stringContaining("later turn failed (transient error"),
       level: "warning",
@@ -1441,24 +1432,6 @@ describe("observer error after a kept close", () => {
     expect(notices.some((n) => n.message.includes("details in debug log"))).toBe(false);
   });
 
-  test("a cooldownHours-0 candidate does not claim a cooldown log entry", async () => {
-    const { fixture, notices } = keptCloseFixture("HTTP 401 Unauthorized");
-    fixture.runtime.resolveModel = async () => ({
-      ok: true as const,
-      source: "candidate" as const,
-      candidateConfig: { provider: "test", id: "model", cooldownHours: 0 },
-      model: { provider: "test", id: "model", contextWindow: 1_000_000 },
-      apiKey: "test",
-    });
-
-    await fixture.run();
-
-    expect(notices).toContainEqual({
-      message: expect.stringContaining("no cooldown recorded"),
-      level: "warning",
-    });
-    expect(notices.some((n) => n.message.includes("cooldown log"))).toBe(false);
-  });
 });
 
 describe("reflector error after a kept close", () => {
@@ -1476,21 +1449,15 @@ describe("reflector error after a kept close", () => {
       ],
     });
     fixture.runtime.config.reflectAfterTokens = 100;
-    const retryable = vi
-      .spyOn(fixture.runtime, "recordRetryableError")
-      .mockImplementation(() => {});
-    const deterministic = vi
-      .spyOn(fixture.runtime, "recordDeterministicError")
-      .mockImplementation(() => {});
     agents.runReflector.mockResolvedValue({
       reflections: [reflection("rrrrrrrrrrrr", ["aaaaaaaaaaaa"])],
       errorAfterClose,
     });
-    return { fixture, notices, retryable, deterministic };
+    return { fixture, notices };
   }
 
-  test("a deterministic error keeps the review and cools the model down", async () => {
-    const { fixture, notices, retryable } = keptReviewFixture("HTTP 401 Unauthorized");
+  test("a deterministic error keeps the review and reports the failure", async () => {
+    const { fixture, notices } = keptReviewFixture("HTTP 401 Unauthorized");
 
     await fixture.run();
 
@@ -1498,11 +1465,6 @@ describe("reflector error after a kept close", () => {
       entryId: "big-1",
       state: "recorded",
     });
-    expect(retryable).toHaveBeenCalledWith(
-      { provider: "test", id: "model" },
-      expect.objectContaining({ message: "Reflector API error: HTTP 401 Unauthorized" }),
-      "reflector",
-    );
     expect(notices).toContainEqual({
       message: expect.stringContaining("later turn failed (deterministic error"),
       level: "warning",
@@ -1511,23 +1473,22 @@ describe("reflector error after a kept close", () => {
   });
 
   test("a bare status code is classified like the throw path", async () => {
-    const { fixture, retryable } = keptReviewFixture("401");
+    const { fixture, notices } = keptReviewFixture("401");
 
     await fixture.run();
 
-    expect(retryable).toHaveBeenCalledWith(
-      { provider: "test", id: "model" },
-      expect.objectContaining({ message: "Reflector API error: 401" }),
-      "reflector",
-    );
+    expect(notices).toContainEqual({
+      message: expect.stringContaining("later turn failed (deterministic error"),
+      level: "warning",
+    });
+
   });
 
   test("a bare retryable code is not treated as deterministic", async () => {
-    const { fixture, notices, retryable } = keptReviewFixture("429");
+    const { fixture, notices } = keptReviewFixture("429");
 
     await fixture.run();
 
-    expect(retryable).not.toHaveBeenCalled();
     expect(notices).toContainEqual({
       message: expect.stringContaining("later turn failed (transient error"),
       level: "warning",
@@ -1535,26 +1496,27 @@ describe("reflector error after a kept close", () => {
   });
 
   test("a status-shaped token count is not treated as a status code", async () => {
-    const { fixture, notices, retryable } = keptReviewFixture("processed 401 rows");
+    const { fixture, notices } = keptReviewFixture("processed 401 rows");
 
     await fixture.run();
 
-    expect(retryable).not.toHaveBeenCalled();
     expect(notices).toContainEqual({
       message: expect.stringContaining("later turn failed (transient error"),
       level: "warning",
     });
   });
 
-  test("a deterministic error on the session model cools that model down", async () => {
-    const { fixture, retryable, deterministic } = keptReviewFixture("HTTP 401 Unauthorized");
-    const sessionModel = { provider: "test", id: "session", contextWindow: 1_000_000 };
-    fixture.runtime.resolveModel = async () => ({
-      ok: true as const,
-      source: "session" as const,
-      model: sessionModel,
-      apiKey: "test",
-    });
+  test("does not mark the model as skipped when a trailing error ends the reflector stage", async () => {
+    const { fixture } = keptReviewFixture("HTTP 503 Service Unavailable");
+    const skip = vi.spyOn(fixture.runtime, "skipFailedForCycle");
+
+    await fixture.run();
+
+    expect(skip).not.toHaveBeenCalled();
+  });
+
+  test("a transient error keeps the review and warns", async () => {
+    const { fixture, notices } = keptReviewFixture("Stream connection severed");
 
     await fixture.run();
 
@@ -1562,75 +1524,6 @@ describe("reflector error after a kept close", () => {
       entryId: "big-1",
       state: "recorded",
     });
-    expect(retryable).toHaveBeenCalledWith(undefined, expect.any(Error), "reflector");
-    expect(deterministic).toHaveBeenCalledWith(
-      sessionModel,
-      expect.objectContaining({ message: "Reflector API error: HTTP 401 Unauthorized" }),
-      "reflector",
-      undefined,
-    );
-  });
-
-  test("thinking-only cooldownHours: 0 reports no cooldown for a kept session review", async () => {
-    const { fixture, notices, deterministic } = keptReviewFixture("HTTP 401 Unauthorized");
-    deterministic.mockRestore();
-    const recordDeterministic = vi.spyOn(fixture.runtime, "recordDeterministicError");
-    const sessionModel = { provider: "test", id: "session", contextWindow: 1_000_000 };
-    const stageModel = { thinking: "low" as const, cooldownHours: 0 };
-    fixture.runtime.config.reflectorModel = stageModel;
-    fixture.runtime.resolveModel = async () => ({
-      ok: true as const,
-      source: "session" as const,
-      model: sessionModel,
-      apiKey: "test",
-    });
-
-    await fixture.run();
-
-    expect(recordDeterministic).toHaveBeenCalledWith(
-      sessionModel,
-      expect.objectContaining({ message: "Reflector API error: HTTP 401 Unauthorized" }),
-      "reflector",
-      stageModel,
-    );
-    expect(notices).toContainEqual({
-      message: expect.stringContaining("deterministic error; no cooldown recorded"),
-      level: "warning",
-    });
-    expect(notices.some((notice) => notice.message.includes("details in cooldown log"))).toBe(
-      false,
-    );
-    expect(existsSync(cooldownFile)).toBe(false);
-  });
-
-  test("a session model with no coolable identity does not claim a cooldown log entry", async () => {
-    const { fixture, notices } = keptReviewFixture("HTTP 401 Unauthorized");
-    fixture.runtime.resolveModel = async () => ({
-      ok: true as const,
-      source: "session" as const,
-      model: { contextWindow: 1_000_000 },
-      apiKey: "test",
-    });
-
-    await fixture.run();
-
-    expect(notices).toContainEqual({
-      message: expect.stringContaining("no cooldown recorded"),
-      level: "warning",
-    });
-    expect(notices.some((n) => n.message.includes("details in cooldown log"))).toBe(false);
-  });
-
-  test("a transient error keeps the review and only warns", async () => {
-    const { fixture, notices, retryable } = keptReviewFixture("Stream connection severed");
-
-    await fixture.run();
-
-    expect(fixture.runtime.getCursor("reflector")).toEqual({
-      entryId: "big-1",
-      state: "recorded",
-    });
-    expect(retryable).not.toHaveBeenCalled();
     expect(notices).toContainEqual({
       message: expect.stringContaining("later turn failed (transient error"),
       level: "warning",
@@ -1638,24 +1531,6 @@ describe("reflector error after a kept close", () => {
     expect(notices.some((n) => n.message.includes("severed"))).toBe(false);
   });
 
-  test("a cooldownHours-0 candidate does not claim a cooldown log entry", async () => {
-    const { fixture, notices } = keptReviewFixture("HTTP 401 Unauthorized");
-    fixture.runtime.resolveModel = async () => ({
-      ok: true as const,
-      source: "candidate" as const,
-      candidateConfig: { provider: "test", id: "model", cooldownHours: 0 },
-      model: { provider: "test", id: "model", contextWindow: 1_000_000 },
-      apiKey: "test",
-    });
-
-    await fixture.run();
-
-    expect(notices).toContainEqual({
-      message: expect.stringContaining("no cooldown recorded"),
-      level: "warning",
-    });
-    expect(notices.some((n) => n.message.includes("cooldown log"))).toBe(false);
-  });
 });
 
 describe("observer turn-cap exhaustion", () => {
@@ -1681,22 +1556,18 @@ describe("observer turn-cap exhaustion", () => {
     expect(agents.runObserver).toHaveBeenCalledTimes(1);
   });
 
-  test("a candidate that exhausts the cap is skipped in-cycle without a persisted cooldown", async () => {
+  test("a candidate that exhausts the cap is skipped for the rest of the stage", async () => {
     const fixture = makePipelineFixture({
       observeAfterTokens: 100,
       entries: [rawMessage("big-1", "x".repeat(40_000))],
     });
-    const retryable = vi
-      .spyOn(fixture.runtime, "recordRetryableError")
-      .mockImplementation(() => {});
     const skip = vi.spyOn(fixture.runtime, "skipFailedForCycle").mockImplementation(() => {});
     agents.runObserver.mockRejectedValue(turnCapError());
 
     await fixture.run();
 
     // The turn cap is a config/input-size limit: the fallback chain is tried
-    // in-cycle, but the model is never benched via a persisted cooldown.
-    expect(retryable).not.toHaveBeenCalled();
+    // in-cycle.
     expect(skip).toHaveBeenCalled();
     expect(agents.runObserver.mock.calls.length).toBeGreaterThan(1);
   });
@@ -1754,9 +1625,6 @@ describe("reflector turn-cap exhaustion", () => {
 
   test("a candidate that exhausts the cap skips in-cycle and the fallback is tried", async () => {
     const fixture = workerStageFixture("candidate");
-    const retryable = vi
-      .spyOn(fixture.runtime, "recordRetryableError")
-      .mockImplementation(() => {});
     const skip = vi.spyOn(fixture.runtime, "skipFailedForCycle");
     let attempt = 0;
     fixture.runtime.resolveModel = async () => {
@@ -1775,7 +1643,6 @@ describe("reflector turn-cap exhaustion", () => {
 
     await fixture.run();
 
-    expect(retryable).not.toHaveBeenCalled();
     expect(skip).toHaveBeenCalledWith({ provider: "test", id: "primary" }, "turn_cap");
     expect(agents.runReflector.mock.calls.map(([input]) => input.model?.id)).toEqual([
       "primary",
@@ -1801,9 +1668,6 @@ describe("dropper turn-cap exhaustion", () => {
   test("a candidate that exhausts the cap skips in-cycle and the fallback is tried", async () => {
     const fixture = workerStageFixture("candidate");
     agents.runReflector.mockResolvedValue({ reflections: [] });
-    const retryable = vi
-      .spyOn(fixture.runtime, "recordRetryableError")
-      .mockImplementation(() => {});
     const skip = vi.spyOn(fixture.runtime, "skipFailedForCycle");
     fixture.runtime.resolveModel = async () => {
       const id = agents.runDropper.mock.calls.length === 0 ? "primary" : "fallback";
@@ -1819,7 +1683,6 @@ describe("dropper turn-cap exhaustion", () => {
 
     await fixture.run();
 
-    expect(retryable).not.toHaveBeenCalled();
     expect(skip).toHaveBeenCalledWith({ provider: "test", id: "primary" }, "turn_cap");
     expect(agents.runDropper.mock.calls.map(([input]) => input.model?.id)).toEqual([
       "primary",
@@ -2322,7 +2185,7 @@ describe("dropper pressure valve", () => {
       ],
     });
     fixture.runtime.config.dropperInputMaxTokens = 1_000;
-    fixture.runtime.config.dropperModel = { provider: "test", id: "primary", cooldownHours: 0 };
+    fixture.runtime.config.dropperModel = { provider: "test", id: "primary" };
     fixture.runtime.config.dropperFallbackModels = [{ provider: "test", id: "fallback" }];
     let resolutionCount = 0;
     // Registry models carry their maxTokens (boundedMaxTokens caps generation

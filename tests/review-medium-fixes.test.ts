@@ -2,7 +2,7 @@
  * Review follow-ups: every medium finding, one passing criterion each.
  *
  * Written FIRST against untouched code (red), then the fixes land (green).
- * Real Runtime + real stages, module-mocked workers, tmp-isolated cooldowns.
+ * Real Runtime + real stages, module-mocked workers, temporary host state.
  */
 import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,19 +14,6 @@ const testDir = join(tmpdir(), `pi-blackhole-review-medium-${Date.now()}`);
 vi.mock("@earendil-works/pi-coding-agent", async (importOriginal) => {
   const actual = (await importOriginal()) as Record<string, unknown>;
   return { ...actual, getAgentDir: () => testDir };
-});
-
-const recordCooldownSpy = vi.hoisted(() => vi.fn());
-
-vi.mock("../src/om/cooldown.js", async (importOriginal) => {
-  const actual = (await importOriginal()) as Record<string, unknown>;
-  return {
-    ...actual,
-    recordCooldown: (...args: unknown[]) => {
-      recordCooldownSpy(...args);
-      return (actual.recordCooldown as (...a: unknown[]) => unknown)(...args);
-    },
-  };
 });
 
 import type { ConsolidationCtx } from "../src/om/consolidation.js";
@@ -144,7 +131,6 @@ beforeEach(() => {
   runReflectorSpy.mockReset();
   runDropperSpy.mockReset();
   runObserverSpy.mockResolvedValue(emptyObserverResult());
-  recordCooldownSpy.mockClear();
 });
 
 afterEach(() => {
@@ -484,8 +470,8 @@ describe("M5: a turn-cap-only record still allows shrink-to-fit", () => {
       rawMessage("m1", textForTokens(20_000, "M5-B")),
     ];
     const runtime = observerRuntime(100, 1_000_000);
-    runtime.config.observerModel = { provider: "test-m5", id: "m5-a", cooldownHours: 0 };
-    runtime.config.observerFallbackModels = [{ provider: "test-m5", id: "m5-b", cooldownHours: 0 }];
+    runtime.config.observerModel = { provider: "test-m5", id: "m5-a" };
+    runtime.config.observerFallbackModels = [{ provider: "test-m5", id: "m5-b" }];
     // A (50k window, tiny output reserve) fits the ~40k chunk and runs;
     // B (60k window, huge output reserve) is the largest but size-skipped.
     const registry = {
@@ -529,10 +515,8 @@ describe("M5: a turn-cap-only record still allows shrink-to-fit", () => {
     // ~10k tokens each: the full ~40k pool fits A but not B (see M5-observer).
     const { entries, ids } = reflectorPool(4, `POOL ${"x".repeat(40_000)}`);
     const runtime = reflectorRuntime();
-    runtime.config.reflectorModel = { provider: "test-m5", id: "m5r-a", cooldownHours: 0 };
-    runtime.config.reflectorFallbackModels = [
-      { provider: "test-m5", id: "m5r-b", cooldownHours: 0 },
-    ];
+    runtime.config.reflectorModel = { provider: "test-m5", id: "m5r-a" };
+    runtime.config.reflectorFallbackModels = [{ provider: "test-m5", id: "m5r-b" }];
     const registry = {
       find: (provider: string, id: string) => ({
         provider,
@@ -600,8 +584,8 @@ describe("M5: a turn-cap-only record still allows shrink-to-fit", () => {
     ];
     const runtime = dropperRuntime();
     runtime.config.observationsPoolMaxTokens = 2000;
-    runtime.config.dropperModel = { provider: "test-m5", id: "m5d-a", cooldownHours: 0 };
-    runtime.config.dropperFallbackModels = [{ provider: "test-m5", id: "m5d-b", cooldownHours: 0 }];
+    runtime.config.dropperModel = { provider: "test-m5", id: "m5d-a" };
+    runtime.config.dropperFallbackModels = [{ provider: "test-m5", id: "m5d-b" }];
     const registry = {
       find: (provider: string, id: string) => ({
         provider,
@@ -675,7 +659,6 @@ describe("M6: a length-cut session model breaks instead of burning all attempts"
 
     expect(outcome).toBe("abort");
     expect(runObserverSpy).toHaveBeenCalledTimes(1);
-    expect(recordCooldownSpy).not.toHaveBeenCalled();
   });
 
   test("reflector stops after one length-cut session attempt", async () => {
@@ -702,7 +685,6 @@ describe("M6: a length-cut session model breaks instead of burning all attempts"
 
     expect(outcome.outcome).toBe("abort");
     expect(runReflectorSpy).toHaveBeenCalledTimes(1);
-    expect(recordCooldownSpy).not.toHaveBeenCalled();
   });
 
   test("dropper stops after one length-cut session attempt", async () => {
@@ -736,7 +718,6 @@ describe("M6: a length-cut session model breaks instead of burning all attempts"
 
     expect(outcome).toBe("abort");
     expect(runDropperSpy).toHaveBeenCalledTimes(1);
-    expect(recordCooldownSpy).not.toHaveBeenCalled();
   });
 });
 

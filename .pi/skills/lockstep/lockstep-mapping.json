@@ -243,14 +243,14 @@
       "path": "src/runtime.ts",
       "ours": "src/om/runtime.ts",
       "status": "MODIFIED",
-      "_note": "Extended with: buildCandidateList, findCandidateConfig, recordRetryableError, markConsolidationError, isConsolidationRetryGated, compactionStats, compactWasPiVcc, cooldown integration."
+      "_note": "Extended with: buildCandidateList, findCandidateConfig, skipFailedForCycle, markConsolidationError, isConsolidationRetryGated, compactionStats, compactWasPiVcc."
     },
     {
       "upstream": "pi-observational-memory",
       "path": "src/hooks/consolidation-trigger.ts",
       "ours": "src/om/consolidation.ts",
       "status": "REWRITTEN",
-      "_note": "Same pipeline (observer→reflector→dropper) but each stage has fallback model retry loops, cooldown recording, noAutoCompact pending.json support, observerPreambleMaxTokens capping, MAX_STAGE_ATTEMPTS per stage, and duplicate/empty observation diagnosis."
+      "_note": "Same pipeline (observer→reflector→dropper) but each stage has fallback model retry loops, stage-local failures, noAutoCompact pending.json support, observerPreambleMaxTokens capping, MAX_STAGE_ATTEMPTS per stage, and duplicate/empty observation diagnosis."
     },
     {
       "upstream": "pi-observational-memory",

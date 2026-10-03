@@ -4,7 +4,7 @@
  * Upstream: https://github.com/elpapi42/pi-observational-memory (src/hooks/consolidation-trigger.ts)
  * Modified by pi-vcc-om:
  * - Each stage retries through fallback models when any error occurs.
- * - All errors record cooldown (so the failed model is skipped next iteration).
+ * - Failed models are skipped for the rest of the current stage.
  * - 30s retry gate prevents repeated failed runs (isConsolidationRetryGated).
  */
 import { observedPrefixIndex } from "../core/observation-boundary.js";
@@ -21,7 +21,6 @@ import { workerCacheKey } from "./worker-cache-key.js";
 import { runWorkerAttempt, WorkerAttemptTimeoutError } from "./worker-attempt.js";
 import {
   getDiscardedCount,
-  isCooldownWorthyError,
   isDeterministicError,
   isRetryableError,
   isStaleExtensionContextError,
@@ -103,7 +102,7 @@ import {
   type Reflection,
   type WorkerUsage,
 } from "./ledger/index.js";
-import { WorkerUsageTracker, modelIdentity, workerDiagnostics } from "./worker-usage.js";
+import { WorkerUsageTracker, modelIdentity, workerDiagnostics, type WorkerUsageCallback } from "./worker-usage.js";
 
 export type ResolvedModel = Extract<ResolveResult, { ok: true }>;
 
@@ -152,8 +151,7 @@ type ReflectorStageResult = {
 };
 
 // Max attempts per stage (primary + all fallbacks the runtime will try internally).
-// Each call to resolveModel tries all non-cooldown candidates.  If the agent throws
-// a retryable error, we record cooldown and call resolveModel again (up to this many times).
+// Each call to resolveModel tries the models that have not failed in this stage.
 const MAX_STAGE_ATTEMPTS = 10;
 
 /**
@@ -628,9 +626,8 @@ export function makeModelResolver(
     }
     debugLog(`${stage}.model_unavailable`, { reason: resolved.reason });
     if (!runtime.resolveFailureNotified && ctx.hasUI && ctx.ui) {
-      // Cooldown toast only: a size-skipped session reason also contains
-      // "all candidates exhausted" ("too small for this input") but names no
-      // cooldown, so gating on the reason keeps the toast from misattributing it.
+      // A session model that is too small also reports an exhausted chain.
+      // Do not report it as a failed model.
       if (
         runtime.failedInCycle.size > 0 &&
         resolved.reason.includes("all candidates exhausted") &&
@@ -641,7 +638,7 @@ export function makeModelResolver(
         runtime.tryEmitInfo(
           true,
           ctx.ui,
-          `Observational memory: ${stage} skipped — model unavailable (cooldown set to 0, ${fallbackMsg}, will retry next run)`,
+          `Observational memory: ${stage} skipped — model unavailable (${fallbackMsg}, will retry next run)`,
         );
       } else {
         ctx.ui.notify(`Observational memory: ${stage} skipped — ${resolved.reason}`, "warning");
@@ -972,22 +969,9 @@ export async function runConsolidationPipeline(
 // ── Kept-close error handling (observer + reflector) ─────────────────────────
 
 /**
- * Classify and record a provider failure from a turn after a valid
- * complete=true close that the worker kept.
- *
- * The close is kept, but the failure must not be silent: a deterministic
- * error (bad key, removed model) gets the same cooldown the stage catch
- * applies, so the next cycle falls back instead of reporting success forever;
- * a transient one only warns, since the model just produced a usable close.
- * The error is classified with the same framing the throw path builds
- * (`workerStreamErrorMessage`), so a bare provider code such as `401` is
- * deterministic on both paths and the two cannot drift apart.
- *
- * The toast names only the destination that was written, never the provider
- * body (issue #80): a cooldownHours-0 candidate is only skipped in-memory for
- * the stage, and a session model without provider/id never reaches the
- * cooldown file (`recordDeterministicError` keys it on both), so the
- * not-cooled branch claims no skip and no cooldown.
+ * Report a trailing failure without discarding completed work. Use the same
+ * framing as the throw path so bare provider status codes classify consistently.
+ * Notify with the error class only; the provider body belongs in the debug log.
  */
 function handleWorkerErrorAfterClose(args: {
   runtime: Runtime;
@@ -996,37 +980,12 @@ function handleWorkerErrorAfterClose(args: {
   worker: ConsolidationWorker;
   keptNoun: string;
   errorText: string;
-  resolved: ResolvedModel;
-  stageModelForThinking: ConfiguredModel | undefined;
   coverageId: string | undefined;
   usage?: WorkerUsage;
 }): void {
-  const {
-    runtime,
-    ctx,
-    stage,
-    worker,
-    keptNoun,
-    errorText,
-    resolved,
-    stageModelForThinking,
-    coverageId,
-    usage,
-  } = args;
+  const { runtime, ctx, stage, worker, keptNoun, errorText, coverageId, usage } = args;
   const afterClose = new Error(workerStreamErrorMessage(worker, errorText));
   const deterministic = isDeterministicError(afterClose);
-  // The toast must describe what was actually written: cooldownHours: 0
-  // (including on a thinking-only stage modifier) skips only in-memory, and a
-  // session model without provider/id cannot be written to the cooldown file.
-  const sessionIdentity: { provider?: unknown; id?: unknown } | null | undefined = resolved.model;
-  const stageModel = stageModelConfig(runtime, stage);
-  const cooldownConfig = stageModelForThinking ?? stageModel;
-  const cooled =
-    deterministic &&
-    isCooldownWorthyError(afterClose) &&
-    cooldownConfig?.cooldownHours !== 0 &&
-    typeof sessionIdentity?.provider === "string" &&
-    typeof sessionIdentity?.id === "string";
   if (stage === "observer") {
     debugLog("observer.error_after_close", {
       error: errorText,
@@ -1042,26 +1001,11 @@ function handleWorkerErrorAfterClose(args: {
       usage,
     });
   }
-  if (deterministic) {
-    runtime.recordRetryableError(stageModelForThinking, afterClose, stage);
-    if (!stageModelForThinking) {
-      runtime.recordDeterministicError(resolved.model, afterClose, stage, stageModel);
-    }
-  }
   if (ctx.hasUI) {
-    // Issue #80: the error text can be a provider body; it goes to the
-    // cooldown/debug log only, never into the toast. The pointer itself
-    // must be true too, so it names only a destination that was written.
     ctx.ui?.notify(
       `Observational memory: ${stage} kept its ${keptNoun}, but a later turn failed (${
-        deterministic
-          ? cooled
-            ? "deterministic error, model cooled down; details in cooldown log"
-            : "deterministic error; no cooldown recorded"
-          : runtime.config.debugLog === true
-            ? "transient error; details in debug log"
-            : "transient error; enable debugLog for details"
-      })`,
+        deterministic ? "deterministic" : "transient"
+      } error; ${runtime.config.debugLog === true ? "details in debug log" : "enable debugLog for details"})`,
       "warning",
     );
   }
@@ -1073,12 +1017,29 @@ function handleWorkerErrorAfterClose(args: {
  * entries receive a per-run snapshot from the caller instead.
  */
 async function withWorkerUsage<T>(
+  pi: ExtensionAPI,
+  runtime: Runtime,
+  generation: RuntimeGeneration,
   stage: "observer" | "reflector" | "dropper",
-  run: (usage: WorkerUsageTracker) => Promise<T>,
+  run: (usage: WorkerUsageTracker, onUsage: WorkerUsageCallback) => Promise<T>,
 ): Promise<T> {
   const usage = new WorkerUsageTracker();
   try {
-    return await run(usage);
+    return await run(usage, (call, message) => {
+      usage.recordCall(call);
+      // Pi appends to its current session. Never charge a late response to the next one.
+      if (!message?.usage?.cost || !runtime.isGenerationActive(generation)) return;
+      try {
+        pi.appendUsage?.({
+          kind: `blackhole-${stage}`,
+          provider: message.provider,
+          model: message.responseModel ?? message.model,
+          usage: message.usage,
+        });
+      } catch (error) {
+        debugLog("worker.usage_append_failed", { stage, error: String(error) });
+      }
+    });
   } finally {
     debugLog("worker.usage", { stage, usage: usage.snapshot() });
   }
@@ -1096,7 +1057,7 @@ export function runObserverStage(
   drainRemaining: number = OBSERVER_DRAIN_MAX_BATCHES,
   options?: { dueAfterTokens: number; maxAttempts: number; maxTurns: number; signal: AbortSignal },
 ): Promise<StageOutcome> {
-  return withWorkerUsage("observer", (usage) =>
+  return withWorkerUsage(pi, runtime, generation, "observer", (usage, onUsage) =>
     runObserverStageBody(
       pi,
       runtime,
@@ -1107,6 +1068,7 @@ export function runObserverStage(
       drainRemaining,
       options,
       usage,
+      onUsage,
     ),
   );
 }
@@ -1123,6 +1085,7 @@ async function runObserverStageBody(
     | { dueAfterTokens: number; maxAttempts: number; maxTurns: number; signal: AbortSignal }
     | undefined,
   stageUsage: WorkerUsageTracker,
+  reportUsage: WorkerUsageCallback,
 ): Promise<StageOutcome> {
   if (options)
     generation = { ...generation, signal: AbortSignal.any([generation.signal, options.signal]) };
@@ -1214,6 +1177,7 @@ async function runObserverStageBody(
       drainRemaining - 1,
       undefined,
       stageUsage,
+      reportUsage,
     );
   };
   let chunkTokens = estimateStringTokens(chunk);
@@ -1538,9 +1502,7 @@ async function runObserverStageBody(
         effectiveCtx: effectiveObsCtx,
         model: `${(resolved.model as any).provider}/${(resolved.model as any).id}`,
       });
-      // Size-skip only: a too-small window is not a broken model, so this
-      // never writes a persisted cooldown (which would wedge later cycles
-      // too). The in-cycle skip advances the fallback chain within this run.
+      // A model that cannot fit this input can still handle a smaller one.
       runtime.skipOversizedForCycle(oversizedIdentityForSkip(resolved));
       runtime.tryEmitInfo(
         ctx.hasUI,
@@ -1601,8 +1563,8 @@ async function runObserverStageBody(
             sessionId,
             cacheKey: workerCacheKey("observer", sessionId),
             cacheRetention: runtime.config.cacheRetention,
-            onUsage: (call) => {
-              stageUsage.recordCall(call);
+            onUsage: (call, message) => {
+              reportUsage(call, message);
               runUsage.recordCall(call);
             },
           }),
@@ -1614,10 +1576,8 @@ async function runObserverStageBody(
       if (options && ctx.sessionManager.getSessionId() !== sessionId) return "abort";
 
       // The run closed the chunk and then a later turn failed (a host that
-      // ignores `terminate`). Shared with the reflector stage: same framing,
-      // same cooldown, same toast shape. On shutdown the kept facts are still
-      // saved below (no extra request), but without cooldown or toast — the
-      // runtime is disposed immediately and post-close writes stay minimal.
+      // ignores `terminate`). On shutdown, keep the facts without a retry or
+      // toast; the runtime is about to be disposed.
       if (options && result.errorAfterClose) {
         debugLog("observer.shutdown_error", { error: result.errorAfterClose });
       } else if (result.errorAfterClose) {
@@ -1628,11 +1588,13 @@ async function runObserverStageBody(
           worker: "Observer",
           keptNoun: "completed chunk",
           errorText: result.errorAfterClose,
-          resolved,
-          stageModelForThinking,
           coverageId: coversUpToId,
           usage: runUsage.snapshot(),
         });
+        // The observer may drain another chunk in this stage.
+        runtime.skipFailedForCycle(
+          resolved.source === "candidate" ? resolved.candidateConfig : resolved.model,
+        );
       }
 
       // Prefix-less turn-cap cut: the run recorded facts but proved no head
@@ -1640,8 +1602,7 @@ async function runObserverStageBody(
       // coverage-inert unanchored output — the pool, preamble, reflector,
       // and dropper all read them, while no coverage scan does — then
       // shrink-and-retry exactly like the halve path, or skip-and-break on
-      // a single-entry chunk, which cannot shrink further. Never a
-      // cooldown: a turn cap is an input-size limit, not a model defect.
+      // a single-entry chunk, which cannot shrink further.
       if (result.unanchoredObservations && result.unanchoredObservations.length > 0) {
         // Dedup by observation id against everything already stored: a halve
         // retry re-offers overlapping entries, and a later cycle re-offers the
@@ -1734,7 +1695,7 @@ async function runObserverStageBody(
         // point outside it blind would move the cursor over entries the model
         // never saw. A mismatch fails closed like the no-citation path — the
         // batch is discarded, the cursor stays put, and the fallback chain is
-        // tried without a persisted cooldown.
+        // tried.
         //
         // A length cut landing on the same capped turn is deliberately not
         // treated as an output-shrink trigger here: the remainder the drain
@@ -1873,8 +1834,7 @@ async function runObserverStageBody(
       }
       // Output-length cut on an input the preflight accepted: the output
       // allowance — not the model — is at fault, so this is a size miss, not
-      // a model defect. Size-skip without any persisted cooldown (the next
-      // cycle clears it) and keep shrink-to-fit open: a smaller chunk needs
+      // a model defect. Keep shrink-to-fit open: a smaller chunk needs
       // less output too. A session model has no fallback to advance to, so it
       // falls through to the break-glass below instead.
       if (error instanceof WorkerStreamError && error.lengthCut && !error.turnCapExhausted) {
@@ -1915,11 +1875,7 @@ async function runObserverStageBody(
           continue;
         }
       }
-      // Always try next fallback — don't abort pipeline for a single model failure.
-      // Record cooldown so resolveModel skips this model in the next iteration.
-      // Deterministic 4xx (e.g. MissingSessionID) additionally cools the
-      // resolved model itself: the session model has no candidate config, so
-      // without this it would retry identically on every cycle.
+      // Try the next eligible model without retrying this model in the same stage.
       // Any error reaching this point ran a model that fit. Provider errors
       // and timeouts keep error semantics owning the outcome, so the
       // shrink-to-fit pass stays out — but a turn-cap or output cut is
@@ -1930,51 +1886,28 @@ async function runObserverStageBody(
         sawAttemptError = true;
       const candidateConfig = stageModelForThinking;
       if (error instanceof WorkerStreamError && error.turnCapExhausted) {
-        // Input-size limit, not a broken model: skip in-cycle so the fallback
-        // chain is tried now, but never persist a cooldown — a healthy model
-        // benched for `cooldownHours` after merely hitting `agentMaxTurns` is
-        // what wedged the observer. (The agent returns a partial checkpoint
-        // for a committable prefix, and the halve-and-retry above handles a
-        // multi-entry chunk with none — so this skip now only runs for a
-        // single-entry chunk, which cannot shrink further.)
+        // A singleton that hit its turn cap cannot shrink further.
         runtime.skipFailedForCycle(candidateConfig, "turn_cap");
       } else {
-        runtime.recordRetryableError(candidateConfig, error, "observer");
+        runtime.skipFailedForCycle(candidateConfig ?? resolved.model);
       }
-      if (!candidateConfig)
-        runtime.recordDeterministicError(
-          resolved.model,
-          error,
-          "observer",
-          stageModelConfig(runtime, "observer"),
-        );
       debugLog("observer.error", {
         error: String(error),
         retryable: isRetryableError(error),
         deterministic: isDeterministicError(error),
-        cooldownWorthy: isCooldownWorthyError(error),
         // Records written before a stream error and discarded with the run.
         discardedCount: getDiscardedCount(error),
         usage: runUsage.snapshot(),
       });
-      // A timed-out session model has no candidate config to cool down, so
-      // the loop would re-resolve the same stalled model and burn the full
-      // deadline on every remaining attempt. Treat the stage as exhausted.
-      // A session model cut off by the agent turn cap on a single-entry chunk —
-      // or by an output-length cut on an input the preflight accepted — fails
-      // the same way for the same reason: the turn budget and the output cap
-      // derive from the same window, so a retry spends another whole budget on
-      // an identical outcome. (A turn cap on a multi-entry chunk never reaches
-      // here: the halve-and-retry above continues on the smaller input.)
-      // Candidates differ — turn caps skip in-cycle and provider failures cool
-      // down, then the fallback chain takes over.
+      // The session fallback is last. Retrying the same input on it repeats
+      // the timeout or exhausts the same turn budget or output allowance.
+      // A configured candidate can still hand off to the next model.
       if (
         !candidateConfig &&
         (error instanceof WorkerAttemptTimeoutError ||
           (error instanceof WorkerStreamError && (error.turnCapExhausted || error.lengthCut)))
       )
         break;
-      // Continue loop — resolveModel will skip the cooled-down model
       continue;
     }
   }
@@ -2113,8 +2046,8 @@ export function runReflectorStage(
   generation: RuntimeGeneration,
   resolveModel: (stage: "reflector") => Promise<ResolvedModel | undefined>,
 ): Promise<ReflectorStageResult> {
-  return withWorkerUsage("reflector", (usage) =>
-    runReflectorStageBody(pi, runtime, ctx, generation, resolveModel, usage),
+  return withWorkerUsage(pi, runtime, generation, "reflector", (usage, onUsage) =>
+    runReflectorStageBody(pi, runtime, ctx, generation, resolveModel, usage, onUsage),
   );
 }
 
@@ -2125,6 +2058,7 @@ async function runReflectorStageBody(
   generation: RuntimeGeneration,
   resolveModel: (stage: "reflector") => Promise<ResolvedModel | undefined>,
   stageUsage: WorkerUsageTracker,
+  reportUsage: WorkerUsageCallback,
 ): Promise<ReflectorStageResult> {
   if (!runtime.isGenerationActive(generation)) return { outcome: "abort", sameRunReflections: [] };
   let entries: Entry[];
@@ -2218,8 +2152,6 @@ async function runReflectorStageBody(
         worker: "Reflector",
         keptNoun: "completed review",
         errorText,
-        resolved,
-        stageModelForThinking,
         coverageId: observationCoverageId,
         usage: runUsage.snapshot(),
       });
@@ -2378,20 +2310,12 @@ async function runReflectorStageBody(
         // normal catch, this is an input-size skip, not model unavailability.
         runtime.skipOversizedForCycle(candidateConfig ?? bestModel);
       } else {
-        runtime.recordRetryableError(candidateConfig, error, "reflector");
-        if (!candidateConfig)
-          runtime.recordDeterministicError(
-            bestModel,
-            error,
-            "reflector",
-            stageModelConfig(runtime, "reflector"),
-          );
+        runtime.skipFailedForCycle(candidateConfig ?? bestModel);
       }
       debugLog("reflector.error", {
         error: String(error),
         retryable: isRetryableError(error),
         deterministic: isDeterministicError(error),
-        cooldownWorthy: isCooldownWorthyError(error),
         discardedCount: getDiscardedCount(error),
       });
       runtime.recordConsolidationStageError(ctx, "reflector", error);
@@ -2452,8 +2376,8 @@ async function runReflectorStageBody(
               sessionId,
               cacheKey: workerCacheKey("reflector", sessionId),
               cacheRetention: runtime.config.cacheRetention,
-              onUsage: (call) => {
-                stageUsage.recordCall(call);
+              onUsage: (call, message) => {
+                reportUsage(call, message);
                 batchUsage.recordCall(call);
               },
             }),
@@ -2476,7 +2400,7 @@ async function runReflectorStageBody(
         // pool). Provider errors, a single item even the smallest batch
         // cannot emit, and a session model that must not spin all void the
         // run with the cursor unmoved — classified like a normal attempt
-        // failure so cooldowns and the retry gate behave identically.
+        // failure so model skips and the retry gate behave identically.
         if (
           !isSessionBest &&
           error instanceof WorkerStreamError &&
@@ -2572,9 +2496,7 @@ async function runReflectorStageBody(
         effectiveCtx: effectiveRefCtx,
         model: `${(resolved.model as any).provider}/${(resolved.model as any).id}`,
       });
-      // Size-skip only: a too-small window is not a broken model, so this
-      // never writes a persisted cooldown. The in-cycle skip advances the
-      // fallback chain within this run.
+      // A model that cannot fit this input can still handle a smaller one.
       runtime.skipOversizedForCycle(oversizedIdentityForSkip(resolved));
       runtime.tryEmitInfo(
         ctx.hasUI,
@@ -2629,8 +2551,8 @@ async function runReflectorStageBody(
             sessionId,
             cacheKey: workerCacheKey("reflector", sessionId),
             cacheRetention: runtime.config.cacheRetention,
-            onUsage: (call) => {
-              stageUsage.recordCall(call);
+            onUsage: (call, message) => {
+              reportUsage(call, message);
               runUsage.recordCall(call);
             },
           }),
@@ -2648,8 +2570,7 @@ async function runReflectorStageBody(
       }
       // Output-length cut on an input the preflight accepted: the output
       // allowance — not the model — is at fault, so this is a size miss, not
-      // a model defect. Size-skip without any persisted cooldown (the next
-      // cycle clears it) and keep shrink-to-fit open: smaller batches need
+      // a model defect. Keep shrink-to-fit open: smaller batches need
       // less output too. A session model has no fallback to advance to, so it
       // falls through to the break-glass below instead.
       if (error instanceof WorkerStreamError && error.lengthCut && !error.turnCapExhausted) {
@@ -2682,32 +2603,19 @@ async function runReflectorStageBody(
       if (error instanceof WorkerStreamError && error.turnCapExhausted) {
         runtime.skipFailedForCycle(candidateConfig ?? resolved.model, "turn_cap");
       } else {
-        runtime.recordRetryableError(candidateConfig, error, "reflector");
-        if (!candidateConfig)
-          runtime.recordDeterministicError(
-            resolved.model,
-            error,
-            "reflector",
-            stageModelConfig(runtime, "reflector"),
-          );
+        runtime.skipFailedForCycle(candidateConfig ?? resolved.model);
       }
       debugLog("reflector.error", {
         error: String(error),
         retryable: isRetryableError(error),
         deterministic: isDeterministicError(error),
-        cooldownWorthy: isCooldownWorthyError(error),
         // Reflections recorded before the run failed and discarded with it.
         discardedCount: getDiscardedCount(error),
         usage: runUsage.snapshot(),
       });
-      // A timed-out session model has no candidate config to cool down, so
-      // retrying would stall on the same model for the full deadline again. A
-      // session model cut off by the agent turn cap — or by an output-length
-      // cut on an input the preflight accepted — fails the same way: the turn
-      // budget and the output cap derive from the same window, so a retry
-      // spends another whole budget on an identical outcome. Candidates
-      // differ — they are skipped in-cycle for turn caps (cooled for provider
-      // failures), and the fallback chain takes over.
+      // The session fallback is last. Retrying the same input on it repeats
+      // the timeout or exhausts the same turn budget or output allowance.
+      // A configured candidate can still hand off to the next model.
       if (
         !candidateConfig &&
         (error instanceof WorkerAttemptTimeoutError ||
@@ -2827,7 +2735,7 @@ export function runDropperStage(
   sameRunReflections: Reflection[],
   sameRunReflectionCoverageId: string | undefined,
 ): Promise<StageOutcome> {
-  return withWorkerUsage("dropper", (usage) =>
+  return withWorkerUsage(pi, runtime, generation, "dropper", (usage, onUsage) =>
     runDropperStageBody(
       pi,
       runtime,
@@ -2837,6 +2745,7 @@ export function runDropperStage(
       sameRunReflections,
       sameRunReflectionCoverageId,
       usage,
+      onUsage,
     ),
   );
 }
@@ -2850,6 +2759,7 @@ async function runDropperStageBody(
   sameRunReflections: Reflection[],
   sameRunReflectionCoverageId: string | undefined,
   stageUsage: WorkerUsageTracker,
+  reportUsage: WorkerUsageCallback,
 ): Promise<StageOutcome> {
   if (!runtime.isGenerationActive(generation)) return "abort";
   let entries: Entry[];
@@ -3152,20 +3062,12 @@ async function runDropperStageBody(
         // A singleton still does not fit. This is a size skip, not model unavailability.
         runtime.skipOversizedForCycle(candidateConfig ?? bestModel);
       } else {
-        runtime.recordRetryableError(candidateConfig, error, "dropper");
-        if (!candidateConfig)
-          runtime.recordDeterministicError(
-            bestModel,
-            error,
-            "dropper",
-            stageModelConfig(runtime, "dropper"),
-          );
+        runtime.skipFailedForCycle(candidateConfig ?? bestModel);
       }
       debugLog("dropper.error", {
         error: String(error),
         retryable: isRetryableError(error),
         deterministic: isDeterministicError(error),
-        cooldownWorthy: isCooldownWorthyError(error),
         discardedCount: getDiscardedCount(error),
       });
       runtime.recordConsolidationStageError(ctx, "dropper", error);
@@ -3231,8 +3133,8 @@ async function runDropperStageBody(
               sessionId,
               cacheKey: workerCacheKey("dropper", sessionId),
               cacheRetention: runtime.config.cacheRetention,
-              onUsage: (call) => {
-                stageUsage.recordCall(call);
+              onUsage: (call, message) => {
+                reportUsage(call, message);
                 batchUsage.recordCall(call);
               },
             }),
@@ -3359,9 +3261,7 @@ async function runDropperStageBody(
         effectiveCtx: effectiveDropCtx,
         model: `${(resolved.model as any).provider}/${(resolved.model as any).id}`,
       });
-      // Size-skip only: a too-small window is not a broken model, so this
-      // never writes a persisted cooldown. The in-cycle skip advances the
-      // fallback chain within this run.
+      // A model that cannot fit this input can still handle a smaller one.
       runtime.skipOversizedForCycle(oversizedIdentityForSkip(resolved));
       runtime.tryEmitInfo(
         ctx.hasUI,
@@ -3415,8 +3315,8 @@ async function runDropperStageBody(
             sessionId,
             cacheKey: workerCacheKey("dropper", sessionId),
             cacheRetention: runtime.config.cacheRetention,
-            onUsage: (call) => {
-              stageUsage.recordCall(call);
+            onUsage: (call, message) => {
+              reportUsage(call, message);
               runUsage.recordCall(call);
             },
           }),
@@ -3442,8 +3342,7 @@ async function runDropperStageBody(
       }
       // Output-length cut on an input the preflight accepted: the output
       // allowance — not the model — is at fault, so this is a size miss, not
-      // a model defect. Size-skip without any persisted cooldown (the next
-      // cycle clears it) and keep shrink-to-fit open: smaller batches need
+      // a model defect. Keep shrink-to-fit open: smaller batches need
       // less output too. A session model has no fallback to advance to, so it
       // falls through to the break-glass below instead.
       if (error instanceof WorkerStreamError && error.lengthCut && !error.turnCapExhausted) {
@@ -3476,32 +3375,19 @@ async function runDropperStageBody(
       if (error instanceof WorkerStreamError && error.turnCapExhausted) {
         runtime.skipFailedForCycle(candidateConfig ?? resolved.model, "turn_cap");
       } else {
-        runtime.recordRetryableError(candidateConfig, error, "dropper");
-        if (!candidateConfig)
-          runtime.recordDeterministicError(
-            resolved.model,
-            error,
-            "dropper",
-            stageModelConfig(runtime, "dropper"),
-          );
+        runtime.skipFailedForCycle(candidateConfig ?? resolved.model);
       }
       debugLog("dropper.error", {
         error: String(error),
         retryable: isRetryableError(error),
         deterministic: isDeterministicError(error),
-        cooldownWorthy: isCooldownWorthyError(error),
         // Drop candidates recorded before the run failed and discarded with it.
         discardedCount: getDiscardedCount(error),
         usage: runUsage.snapshot(),
       });
-      // A timed-out session model has no candidate config to cool down, so
-      // retrying would stall on the same model for the full deadline again. A
-      // session model cut off by the agent turn cap — or by an output-length
-      // cut on an input the preflight accepted — fails the same way: the turn
-      // budget and the output cap derive from the same window, so a retry
-      // spends another whole budget on an identical outcome. Candidates
-      // differ — they are skipped in-cycle for turn caps (cooled for provider
-      // failures), and the fallback chain takes over.
+      // The session fallback is last. Retrying the same input on it repeats
+      // the timeout or exhausts the same turn budget or output allowance.
+      // A configured candidate can still hand off to the next model.
       if (
         !candidateConfig &&
         (error instanceof WorkerAttemptTimeoutError ||
