@@ -102,7 +102,12 @@ import {
   type Reflection,
   type WorkerUsage,
 } from "./ledger/index.js";
-import { WorkerUsageTracker, modelIdentity, workerDiagnostics, type WorkerUsageCallback } from "./worker-usage.js";
+import {
+  WorkerUsageTracker,
+  modelIdentity,
+  workerDiagnostics,
+  type WorkerUsageCallback,
+} from "./worker-usage.js";
 
 export type ResolvedModel = Extract<ResolveResult, { ok: true }>;
 
@@ -864,7 +869,8 @@ function maybeLaunchConsolidation(
   // In manual mode, the branch has no OM markers — pending state provides
   // pool fullness and new‑data visibility for reflector/dropper checks.
   const pending = isManualMode(runtime.config) ? readPendingState(sessionId) : undefined;
-  const backlog = drainObserver && sourceEntriesAfter(entries, observerStartIndex(entries, runtime)).length > 0;
+  const backlog =
+    drainObserver && sourceEntriesAfter(entries, observerStartIndex(entries, runtime)).length > 0;
   if (!backlog && !anyStageDue(entries, runtime, pending)) return;
 
   // Capture the generation at launch time so we can detect session changes
@@ -887,8 +893,17 @@ function maybeLaunchConsolidation(
       { enabled: runtime.config.debugLog === true, cwd: ctx.cwd, runId },
       async () => {
         if (!runtime.isGenerationActive(generation)) return;
-        const before = observerStartIndex(consolidationCtx.sessionManager.getBranch() as Entry[], runtime);
-        const outcome = await runConsolidationPipeline(pi, runtime, consolidationCtx, generation, backlog);
+        const before = observerStartIndex(
+          consolidationCtx.sessionManager.getBranch() as Entry[],
+          runtime,
+        );
+        const outcome = await runConsolidationPipeline(
+          pi,
+          runtime,
+          consolidationCtx,
+          generation,
+          backlog,
+        );
         if (outcome === "abort" || !runtime.isGenerationActive(generation)) return;
         const entries = consolidationCtx.sessionManager.getBranch() as Entry[];
         const after = observerStartIndex(entries, runtime);
@@ -919,7 +934,14 @@ export async function runConsolidationPipeline(
   runtime.sizeSkippedInCycle.clear();
   runtime.resolveFailureNotified = false;
   try {
-    const observerOutcome = await runObserverStage(pi, runtime, ctx, generation, resolveModel, drainObserver);
+    const observerOutcome = await runObserverStage(
+      pi,
+      runtime,
+      ctx,
+      generation,
+      resolveModel,
+      drainObserver,
+    );
     if (!runtime.isGenerationActive(generation) || observerOutcome === "abort") return "abort";
   } catch (error) {
     if (!runtime.isGenerationActive(generation)) return "abort";
@@ -937,7 +959,8 @@ export async function runConsolidationPipeline(
   let reflectorResult: ReflectorStageResult;
   try {
     reflectorResult = await runReflectorStage(pi, runtime, ctx, generation, resolveModel);
-    if (!runtime.isGenerationActive(generation) || reflectorResult.outcome === "abort") return "abort";
+    if (!runtime.isGenerationActive(generation) || reflectorResult.outcome === "abort")
+      return "abort";
   } catch (error) {
     if (!runtime.isGenerationActive(generation)) return "abort";
     debugLog("reflector.error", {

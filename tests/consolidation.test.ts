@@ -1349,7 +1349,6 @@ describe("observer error after a kept close", () => {
       message: expect.stringContaining("later turn failed (deterministic error"),
       level: "warning",
     });
-
   });
 
   test("a bare retryable code is not treated as deterministic", async () => {
@@ -1431,7 +1430,6 @@ describe("observer error after a kept close", () => {
     });
     expect(notices.some((n) => n.message.includes("details in debug log"))).toBe(false);
   });
-
 });
 
 describe("reflector error after a kept close", () => {
@@ -1481,7 +1479,6 @@ describe("reflector error after a kept close", () => {
       message: expect.stringContaining("later turn failed (deterministic error"),
       level: "warning",
     });
-
   });
 
   test("a bare retryable code is not treated as deterministic", async () => {
@@ -1530,7 +1527,6 @@ describe("reflector error after a kept close", () => {
     });
     expect(notices.some((n) => n.message.includes("severed"))).toBe(false);
   });
-
 });
 
 describe("observer turn-cap exhaustion", () => {

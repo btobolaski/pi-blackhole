@@ -54,8 +54,7 @@ src/
 │   └── unified-config.ts     # Config loading, scaffolding, defaults, env var overrides, legacy fallback merge
 ├── om/
 │   ├── consolidation.ts      # Worker orchestration (observer → reflector → dropper), fallback resolution, context window checks
-│   ├── runtime.ts             # Model resolution, cooldown integration, pipeline cursors, retry gate
-│   ├── cooldown.ts            # Cooldown persistence and expiry logic
+│   ├── runtime.ts             # Model resolution, stage-local failures, pipeline cursors, retry gate
 │   ├── pending.ts             # Per-session pending file management (manual compaction mode)
 │   ├── model-budget.ts        # effectiveContextWindow() — context window override resolution order
 │   ├── debug-log.ts           # Debug logging (rotation, format)
@@ -102,11 +101,11 @@ When a worker runs, the runtime builds a candidate model list in this order:
 1. Primary stage model (e.g. `observerModel`)
 2. Stage fallback models (e.g. `observerFallbackModels`) — tried in array order
 3. Base model (`model`) — shared across all workers
-4. Session model (the user's main conversation model) — always the last resort, never cooled down
+4. Session model (the user's main conversation model) — last resort, only when `sessionFallback` is enabled
 
 Each candidate is resolved via `modelRegistry.find(provider, id)`. If Pi doesn't know the provider/model combination, it's skipped. The runtime tries up to 10 candidates per stage before giving up (enforced by `MAX_STAGE_ATTEMPTS = 10` in `consolidation.ts`).
 
-**Cooldown-aware skipping:** Before calling a candidate, the runtime checks `isCooldownActive()` (`cooldown.ts`). If the model is in cooldown, it's transparently skipped. Cooldowns are persisted to `pi-blackhole-cooldown.json` and survive Pi restarts. The duration is cause-specific: transient network/overload/5xx failures use the short `cooldownMinutesTransient` window (5 minutes by default), while rate-limit/quota/billing, configuration/auth and unclassified failures use `cooldownHours`. Content refusals, local errors and request-local incompatibilities skip only the current stage.
+**Stage-local skipping:** A failed worker model is unavailable for the rest of the current stage. It is eligible again in the next stage or run. Legacy cooldown settings and files are ignored.
 
 **Context window pre-check:** Before launching the agent loop for a worker, the runtime checks `effectiveContextWindow()` (`model-budget.ts`). If the estimated input (chunk tokens + 8k reserve) exceeds the model's context window, that model is skipped and a retryable error is recorded. Resolution order: (1) `OmModelConfig.contextWindow` override, (2) `model.contextWindow` from Pi's registry, (3) fallback of 128k.
 
@@ -163,13 +162,11 @@ interface OmModelConfig {
   provider?: string;       // required with id — omit both for a thinking-only modifier
   id?: string;             // required with provider — omit both for a thinking-only modifier
   thinking?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
-  cooldownHours?: number;  // default 1h for rate-limit/config/unknown, 0 = disable all persisted cooldowns; stage setting also applies when that stage falls back to the session model
-  cooldownMinutesTransient?: number; // default 5m for network/overload/5xx on configured candidates, 0 = in-cycle only; ignored when cooldownHours is 0; not used by the session fallback
   contextWindow?: number;  // override Pi's registry value; requires provider+id
 }
 ```
 
-A thinking-only entry (`{ "thinking": "low" }`, no `provider`/`id`) is never tried as a model candidate — it supplies the stage thinking level and any `cooldownHours` setting while the worker tracks the session model via `sessionFallback` (default `false`). `cooldownMinutesTransient` applies only to entries with `provider`+`id`; a transient failure on the session fallback stays in-cycle and writes no cooldown. With `sessionFallback: true` the session model is the last candidate. An entry with exactly one of `provider`/`id` is rejected, even with valid `thinking`.
+A thinking-only entry (`{ "thinking": "low" }`, no `provider`/`id`) is never tried as a model candidate — it supplies the stage thinking level while the worker tracks the session model via `sessionFallback` (default `false`). With `sessionFallback: true` the session model is the last candidate. An entry with exactly one of `provider`/`id` is rejected, even with valid `thinking`.
 
 **Model ID resolution:** `modelRegistry.find(provider, id)` is used to resolve models. This means:
 - Models explicitly in `models.json` work (they're registered)
@@ -234,7 +231,7 @@ The interaction matrix:
 | manual | (any) | skipped | Pi handles | blackhole handles |
 | off | (any) | skipped | Pi handles | blackhole handles |
 
-**On any yield** (pi-default engine, manual/off, or the defensive empty-summary decline), Pi's own summarizer runs the summary on the **active session model** — never an OM worker model; `sessionFallback` and OM cooldown policy do not apply to it. With `compactionEngine: "blackhole"` no model is called for the summary (deterministic VCC extraction + ledger projection). Yields trace `before_compact.yields_to_pi_summarizer` {reason, model} and warn once per cooldown window when the session model is in one of blackhole's own cooldown windows. If the session model must not summarize: `/model`, or engine "blackhole".
+**On any yield** (pi-default engine, manual/off, or the defensive empty-summary decline), Pi's own summarizer runs the summary on the **active session model** — never an OM worker model; `sessionFallback` does not apply to it. With `compactionEngine: "blackhole"` no model is called for the summary (deterministic VCC extraction + ledger projection). Yields trace `before_compact.yields_to_pi_summarizer` {reason, model}. If the session model must not summarize: `/model`, or engine "blackhole".
 
 `tailBehavior` controls how much stays visible after compaction. Only applies when `compactionEngine: "blackhole"`:
 - `"minimal"` (default) — keep the last user turn, or use Pi's later safe split-turn boundary for an oversized current turn. Everything before the chosen boundary is compiled.
@@ -481,10 +478,6 @@ After writing the new config, old locations are unused. Recommend keeping them a
 
 This is handled by `loadUnifiedConfig()` in `src/core/unified-config.ts:90-118`.
 
-### Cooldowns persist across restarts
-
-`~/.pi/agent/pi-blackhole/pi-blackhole-cooldown.json` — if the user switches models, stale cooldowns for old models are harmless but can be cleaned up. Cooldown entries have `until` (ISO timestamp), `reason`, `stage`, and an optional `cause` field. Expired entries are lazily cleaned on read; a new shorter cooldown never shortens an active longer one.
-
 ### Models must be known to Pi
 
 If a model ID+provider combination isn't known to Pi's `modelRegistry`, the pipeline skips it with a warning. This applies to:
@@ -533,7 +526,6 @@ These are preserved by `saveUnifiedConfig()` and ignored by the runtime. Good fo
 | File | Purpose |
 |------|---------|
 | `~/.pi/agent/pi-blackhole/pi-blackhole-config.json` | Main config |
-| `~/.pi/agent/pi-blackhole/pi-blackhole-cooldown.json` | Persisted model cooldowns (survives restarts) |
 | `~/.pi/agent/pi-blackhole/<sessionId>-pending.json` | Per-session pending state (manual compaction mode) |
 | `~/.pi/agent/pi-blackhole/diag.log` | Background diagnostics (always on). JSONL, rotated at 256 KB with one `.1` backup. Honors `PI_CODING_AGENT_DIR`; write failures are dropped rather than affecting the session. |
 | `~/.pi/agent/pi-blackhole/debug.ndjson` | Debug logging output (when `debugLog: true`). Rotates at 10 MB (renamed to `.1`, then overwritten). |
@@ -604,9 +596,12 @@ After verification, the setup is complete. The user can forget about it until th
 
 ### Unobserved raw tail (opt-in)
 
-`tailBehavior: "unobserved"` retains original messages after trustworthy completed OM observation coverage, backing up to a complete user turn to avoid splitting tool interactions. Missing, invalid or disconnected coverage retains extra original history. Compaction and VCC never advance OM coverage. Pending observer input remains the original branch, including across restart and repeated compactions; no blocking observer flush is added.
+`tailBehavior: "unobserved"` keeps both Pi's recent tail and all original messages after trustworthy completed OM observation coverage. It can cut inside a user turn but must keep tool calls with their results. Missing, invalid or disconnected coverage retains extra original history. Compaction and VCC never advance OM coverage. Pending observer input remains the original branch, including across restart and repeated compactions; no blocking observer flush is added.
 
-The default remains `"minimal"`; `"pi-default"` is unchanged. This mode does not truncate retained tool outputs. If the raw tail plus summary cannot fit the model context minus Pi's `reserveTokens`, capacity is unknown, or no useful summary exists, Blackhole defers compaction rather than dropping the tail or invoking native summarization. Overflow recovery is the exception: after its tool-safe intra-turn cut, an empty unobserved selection retries in-house with the minimal tail cut (Pi's split-turn boundary, or compact-all when Pi offers none), and only if that cannot progress yields to Pi's native summarizer so the same oversized request is not retried unchanged. Token estimates are not a provider acceptance guarantee.
+If a compaction would keep the same raw tail and summary, Blackhole defers it. If observer coverage limits the cut and `contextPressureFallback` is off, automatic retries wait until the relevant inputs change.
+
+The default remains `"minimal"`; `"pi-default"` is unchanged. This mode does not truncate retained tool outputs. If the raw tail plus summary cannot fit the model context minus Pi's `reserveTokens`, capacity is unknown, or no useful summary exists, Blackhole defers compaction rather than dropping the tail or invoking native summarization. Overflow recovery is the exception: if neither the recent-tail cut nor the observation-limited tool-safe cut can make progress, Blackhole retries in-house with the minimal tail cut (Pi's split-turn boundary, or compact-all when Pi offers none), and only if that cannot progress yields to Pi's native summarizer so the same oversized request is not retried unchanged. Token estimates are not a provider acceptance guarantee.
+
 ### Reusable VCC pressure fallback (opt-in)
 
 `contextPressureFallback: "vcc"` enables a pressure fallback independently of `tailBehavior`; the default is `"off"`, so existing modes retain their behavior. A preferred context that fits is left alone. Otherwise VCC bridges older retained messages and keeps a recent raw suffix bounded by Pi's `keepRecentTokens`, using the model window minus `reserveTokens` and the current system prompt. Whole user-turn boundaries conservatively keep tool interactions together. If the newest turn cannot fit, capacity is unknown, or no useful summary is available, compaction explicitly defers. No native fallback silently drops the protected backlog.

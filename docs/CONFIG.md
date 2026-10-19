@@ -140,7 +140,7 @@ Controls how much of the recent transcript stays *visible* after compaction. Onl
 |-------|----------|
 | `"pi-default"` | Use Pi's `firstKeptEntryId` — respects Pi's `keepRecentTokens` (~20k tokens kept). Messages before Pi's cut are compiled into the summary and removed from view. |
 | `"minimal"` | Keep only the last user message, unless Pi provides a later safe split-turn boundary for an oversized current turn. Everything before the chosen boundary gets compiled and removed (default for both auto-triggered and manual `/blackhole`). When the live window has no user message after its first message (one long run), Pi's cut applies; with no usable Pi cut (for example overflow recovery that finds none), everything is compiled and no tail is kept. |
-| `"unobserved"` | Keep original context after completed observer coverage, backing up to a safe user-turn boundary. Unknown or incomplete coverage keeps extra context; an oversized protected tail defers compaction. During overflow recovery, a tool-safe intra-turn cut runs first; if it still selects nothing, the minimal tail cut is tried, and only then a yield to Pi's summarizer replaces the deferral. Opt-in; default stays `"minimal"`. |
+| `"unobserved"` | Keep the larger of Pi’s recent tail and the original context after completed observer coverage, backing up only as far as needed to keep related tool calls and results together. Unknown or incomplete coverage keeps extra context; an oversized protected tail defers compaction. On overflow, if Pi's recent tail prevents progress, try the tool-safe coverage cut. If that also cannot advance, try the minimal tail cut and then yield to Pi's summarizer if needed. Opt-in; default stays `"minimal"`. |
 
 **Visual comparison:**
 
@@ -521,7 +521,7 @@ Budget basis for the dropper's supplementary context. The existing observation s
 
 ### `observerChunkMaxTokens`
 
-Max source-entry tokens sent to the observer per chunk. The chunk is the oldest contiguous prefix of unobserved entries; overflow stays in the backlog and drains in bounded follow-up batches (same run, at most 3), so the coverage cursor never advances past entries the model was not shown.
+Max source-entry tokens sent to the observer per chunk. The chunk is the oldest contiguous prefix of unobserved entries; overflow stays in the backlog and drains in bounded passes (up to four chunks each), so the coverage cursor never advances past entries the model was not shown.
 
 | Type | Default |
 |------|---------|
@@ -923,9 +923,12 @@ See [`docs/APPEND_COMPACTION.md`](docs/APPEND_COMPACTION.md) for the fallback, b
 
 ### Unobserved raw tail (opt-in)
 
-`tailBehavior: "unobserved"` retains original messages after trustworthy completed OM observation coverage, backing up to a complete user turn to avoid splitting tool interactions. Missing, invalid or disconnected coverage retains extra original history. Compaction and VCC never advance OM coverage. Pending observer input remains the original branch, including across restart and repeated compactions; no blocking observer flush is added.
+`tailBehavior: "unobserved"` keeps both Pi's recent tail and all original messages after trustworthy completed OM observation coverage. It can cut inside a user turn but must keep tool calls with their results. Missing, invalid or disconnected coverage retains extra original history. Compaction and VCC never advance OM coverage. Pending observer input remains the original branch, including across restart and repeated compactions; no blocking observer flush is added.
 
-The default remains `"minimal"`; `"pi-default"` is unchanged. This mode does not truncate retained tool outputs. If the raw tail plus summary cannot fit the model context minus Pi's `reserveTokens`, capacity is unknown, or no useful summary exists, Blackhole defers compaction rather than dropping the tail or invoking native summarization. Overflow recovery is the exception: after its tool-safe intra-turn cut, an empty unobserved selection retries in-house with the minimal tail cut (Pi's split-turn boundary, or compact-all when Pi offers none), and only if that cannot progress yields to Pi's native summarizer so the same oversized request is not retried unchanged. Token estimates are not a provider acceptance guarantee.
+If a compaction would keep the same raw tail and summary, Blackhole defers it. If observer coverage limits the cut and `contextPressureFallback` is off, automatic retries wait until the relevant inputs change.
+
+The default remains `"minimal"`; `"pi-default"` is unchanged. This mode does not truncate retained tool outputs. If the raw tail plus summary cannot fit the model context minus Pi's `reserveTokens`, capacity is unknown, or no useful summary exists, Blackhole defers compaction rather than dropping the tail or invoking native summarization. Overflow recovery is the exception: if neither the recent-tail cut nor the observation-limited tool-safe cut can make progress, Blackhole retries in-house with the minimal tail cut (Pi's split-turn boundary, or compact-all when Pi offers none), and only if that cannot progress yields to Pi's native summarizer so the same oversized request is not retried unchanged. Token estimates are not a provider acceptance guarantee.
+
 ### Reusable VCC pressure fallback (opt-in)
 
 `contextPressureFallback: "vcc"` enables a pressure fallback independently of `tailBehavior`; the default is `"off"`, so existing modes retain their behavior. A preferred context that fits is left alone. Otherwise VCC bridges older retained messages and keeps a recent raw suffix bounded by Pi's `keepRecentTokens`, using the model window minus `reserveTokens` and the current system prompt. Whole user-turn boundaries conservatively keep tool interactions together. If the newest turn cannot fit, capacity is unknown, or no useful summary is available, compaction explicitly defers. No native fallback silently drops the protected backlog.

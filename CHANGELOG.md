@@ -9,6 +9,7 @@
 
 - Recall never falls back to abandoned branches when the active lineage is empty or unavailable.
 - The observer keeps working through its backlog while Pi is idle, including a final batch below the normal trigger threshold.
+- Unobserved-tail compaction can cut inside a long turn without separating tool calls from results. It skips unchanged cuts and summaries until inputs change.
 - Blackhole status appears below the editor without taking up space in Pi’s footer.
 
 ---

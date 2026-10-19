@@ -19,6 +19,7 @@ import {
 } from "../core/summarize";
 import {
   buildAppendOnlyDetails,
+  findLatestCompactionEntry,
   coverageForMessages,
   projectAppendOnlyContext,
 } from "../core/compaction-chain.js";
@@ -217,9 +218,8 @@ export function buildOwnCut(
   /** "pi-default" = use Pi's cut, "minimal" = keep only last user message (current). */
   tailBehavior?: "pi-default" | "minimal" | "unobserved",
   options?: {
-    /** Overflow recovery may cut inside the active turn at a tool-safe
-     *  assistant boundary when no user-turn boundary advanced the window. */
-    allowIntraTurnCut?: boolean;
+    /** Overflow recovery may use a safe observed cut even if Pi's recent tail prevents progress. */
+    overflow?: boolean;
   },
 ): OwnCutResult {
   // Find the last compaction entry and its firstKeptEntryId
@@ -239,44 +239,35 @@ export function buildOwnCut(
     const keptIndex = lastKeptId ? branchEntries.findIndex((entry) => entry.id === lastKeptId) : -1;
     const liveStart =
       lastCompactionIdx < 0 ? 0 : keptIndex >= 0 ? keptIndex : lastCompactionIdx + 1;
-    const messages = branchEntries
-      .slice(liveStart)
-      .filter((entry) => entry.type === "message" && entry.message);
-    if (messages.length === 0) return { ok: false, reason: "no_live_messages" };
-    const boundary = observedPrefixIndex(branchEntries);
-    let cut = messages.findIndex((entry) => branchEntries.indexOf(entry) > boundary);
-    const firstUnobservedCut = cut < 0 ? messages.length - 1 : cut;
-    if (cut < 0) cut = messages.length - 1;
-    // A whole user turn is the conservative validity boundary. In particular,
-    // an observed tool call must not be separated from its pending result.
-    while (
-      cut > 0 &&
-      (messages[cut].message.role !== "user" ||
-        !isToolSafeCut(branchEntries, branchEntries.indexOf(messages[cut])))
-    )
-      cut--;
-    // No user-turn boundary inside the retained window (e.g. one long active
-    // turn). On overflow recovery, fall back to the first unobserved tool-safe
-    // cut so the observed prefix can be summarized instead of deferring every
-    // attempt (#215). Tool-safety alone is the hard constraint: never orphan a
-    // retained tool result, never split a call/result pair.
-    if (options?.allowIntraTurnCut && cut === 0 && firstUnobservedCut > 0) {
-      let alt = firstUnobservedCut;
-      while (alt > 0 && !isToolSafeCut(branchEntries, branchEntries.indexOf(messages[alt]))) alt--;
-      if (alt > 0 && messages[alt].message.role !== "toolResult") cut = alt;
+    const sources = branchEntries.flatMap((entry, index) =>
+      index >= liveStart && isProviderConversationEntry(entry) ? [{ entry, index }] : [],
+    );
+    if (!sources.some(({ entry }) => entry.type === "message" && entry.message)) {
+      return { ok: false, reason: "no_live_messages" };
     }
+    const boundary = observedPrefixIndex(branchEntries);
+    const firstUnobserved = sources.findIndex(({ index }) => index > boundary);
+    const coverageCut = firstUnobserved < 0 ? sources.length - 1 : firstUnobserved;
+
+    // Keep both Pi's recent tail and the original unobserved suffix. A Pi cut
+    // on metadata resolves to the next conversation entry.
+    const piIndex = branchEntries.findIndex((entry) => entry.id === piFirstKeptEntryId);
+    const piCut = piIndex < liveStart ? -1 : sources.findIndex(({ index }) => index >= piIndex);
+    const toolSafe = (candidate: number) => {
+      while (candidate > 0 && !isToolSafeCut(branchEntries, sources[candidate].index)) candidate--;
+      return candidate;
+    };
+    let cut = toolSafe(piCut < 0 ? coverageCut : Math.min(coverageCut, piCut));
+    if (options?.overflow && cut === 0) cut = toolSafe(coverageCut);
+
+    const selected = sources
+      .slice(0, cut)
+      .filter(({ entry }) => entry.type === "message" && entry.message);
     return {
       ok: true,
-      messages: messages.slice(0, cut).map((entry) => entry.message),
-      selectedIds: messages.slice(0, cut).map((entry) => entry.id),
-      firstKeptEntryId:
-        branchEntries.find(
-          (entry, index) =>
-            index >= liveStart &&
-            index > boundary &&
-            index < branchEntries.indexOf(messages[cut]) &&
-            isProviderConversationEntry(entry),
-        )?.id ?? messages[cut].id,
+      messages: selected.map(({ entry }) => entry.message),
+      selectedIds: selected.map(({ entry }) => entry.id),
+      firstKeptEntryId: sources[cut].entry.id,
       compactAll: false,
     };
   }
@@ -426,6 +417,25 @@ export function buildOwnCut(
   };
 }
 
+/** Inputs that can unlock an observation-limited cut; growth beyond it cannot. */
+export function unobservedCompactionState(
+  entries: Entry[],
+  config: Runtime["config"],
+  cut = buildOwnCut(entries, undefined, "unobserved"),
+): string {
+  return JSON.stringify([
+    cut.ok ? cut.firstKeptEntryId : cut.reason,
+    entries
+      .filter(
+        (entry) =>
+          entry.type === "compaction" ||
+          (entry.type === "custom" && entry.customType?.startsWith("om.")),
+      )
+      .map((entry) => entry.id),
+    config,
+  ]);
+}
+
 const REASON_MESSAGES: Record<OwnCutCancelReason, string> = {
   no_live_messages: "blackhole: Nothing to compact (no live messages)",
   too_few_live_messages:
@@ -560,12 +570,12 @@ export const registerBeforeCompactHook = (pi: ExtensionAPI, omRuntime: Runtime) 
       piFirstKeptEntryId: preparation.firstKeptEntryId,
     });
 
-    const allowIntraTurnCut = event.reason === "overflow";
+    const overflow = event.reason === "overflow";
     let ownCut = buildOwnCut(
       branchEntries as any[],
       preparation.firstKeptEntryId,
       effectiveTailBehavior,
-      { allowIntraTurnCut },
+      { overflow },
     );
     if (!ownCut.ok) {
       const lastComp = [...branchEntries].reverse().find((e: any) => e.type === "compaction");
@@ -647,9 +657,8 @@ export const registerBeforeCompactHook = (pi: ExtensionAPI, omRuntime: Runtime) 
     // On overflow, an unobserved cut that selects nothing cannot advance
     // firstKept; the same raw window would remain. Before yielding to Pi's
     // summarizer, try the minimal tail cut in-house: it can honor Pi's
-    // split-turn boundary even when unobserved has no usable user-turn
-    // boundary (#219). Non-overflow compaction keeps the unobserved retention
-    // contract and defers instead.
+    // split-turn boundary when coverage cannot advance the cut (#219).
+    // Outside overflow, preserve the unobserved tail.
     if (
       event.reason === "overflow" &&
       effectiveTailBehavior === "unobserved" &&
@@ -822,33 +831,21 @@ export const registerBeforeCompactHook = (pi: ExtensionAPI, omRuntime: Runtime) 
       }
     }
 
-    // A cut that selects nothing cannot move firstKept: the same summary and
-    // the same raw tail would be written again. On overflow, no amount of
-    // re-summarizing helps — yield to Pi, which can split the turn and reads
-    // the raw messages. Otherwise keep the active window intact and wait for
-    // an observed/turn boundary instead of writing a no-op compaction (#215).
+    // Overflow cannot recover by rewriting a summary without freeing raw context.
     if (
+      overflow &&
       effectiveTailBehavior === "unobserved" &&
       !ownCut.compactAll &&
       ownCut.selectedIds.length === 0
     ) {
-      if (allowIntraTurnCut) {
-        trace("before_compact.yield_to_pi_overflow", { reason: "no_unobserved_progress" });
-        noteYieldToPiSummarizer(omRuntime, ctx, "unobserved_no_progress_overflow");
-        ctx.ui?.notify?.(
-          "blackhole: no observed cut can free space inside the active turn; yielding this compaction to Pi's summarizer to recover.",
-          "warning",
-        );
-        omRuntime.lastCompactCancelled = false;
-        return;
-      }
-      trace("before_compact.cancel", { reason: "no_unobserved_progress" });
+      trace("before_compact.yield_to_pi_overflow", { reason: "no_unobserved_progress" });
+      noteYieldToPiSummarizer(omRuntime, ctx, "unobserved_no_progress_overflow");
       ctx.ui?.notify?.(
-        "blackhole: unobserved tail preserved; no newly observed content can be summarized yet, keeping the active window intact.",
+        "blackhole: no observed cut can free space inside the active turn; yielding this compaction to Pi's summarizer to recover.",
         "warning",
       );
-      omRuntime.lastCompactCancelled = true;
-      return { cancel: true };
+      omRuntime.lastCompactCancelled = false;
+      return;
     }
 
     trace("before_compact.proceeding", {
@@ -954,15 +951,20 @@ export const registerBeforeCompactHook = (pi: ExtensionAPI, omRuntime: Runtime) 
     // Git working-tree tags for fresh-window annotations; empty (no
     // annotations) outside a repo or if git fails.
     const gitTags = loadGitFileTags(ctx.cwd ?? process.cwd());
-    const summary = compile({
-      messages,
-      previousSummary: preparation.previousSummary,
-      fileOps,
-      sourceIndices,
-      touchMessages: agentMessages,
-      cwd: ctx.cwd ?? process.cwd(),
-      gitTags,
-    });
+    const summary =
+      effectiveTailBehavior === "unobserved" &&
+      agentMessages.length === 0 &&
+      preparation.previousSummary
+        ? stripOMContent(preparation.previousSummary)
+        : compile({
+            messages,
+            previousSummary: preparation.previousSummary,
+            fileOps,
+            sourceIndices,
+            touchMessages: agentMessages,
+            cwd: ctx.cwd ?? process.cwd(),
+            gitTags,
+          });
     const freshSegmentSummary =
       omRuntime.config.compactionSummaryMode === "append"
         ? compileSegment({
@@ -1125,6 +1127,31 @@ export const registerBeforeCompactHook = (pi: ExtensionAPI, omRuntime: Runtime) 
     // must not key off footer-inclusive omContent.)
     const fallbackSummary = summary + "\n\n" + omContent;
     if (effectiveTailBehavior === "unobserved") {
+      const previous = findLatestCompactionEntry(branchEntries);
+      omRuntime.unobservedCompactionNoProgress = undefined;
+      if (previous?.firstKeptEntryId === firstKeptEntryId && previous.summary === fallbackSummary) {
+        // The same cut and fallback summary cannot produce useful new context.
+        // Do not replace an unchanged append checkpoint with a v1 fallback.
+        const coverageCut = buildOwnCut(branchEntries, undefined, "unobserved");
+        if (
+          !pressureEnabled &&
+          coverageCut.ok &&
+          coverageCut.firstKeptEntryId === firstKeptEntryId
+        ) {
+          omRuntime.unobservedCompactionNoProgress = unobservedCompactionState(
+            branchEntries as Entry[],
+            omRuntime.config,
+            coverageCut,
+          );
+        }
+        trace("before_compact.cancel", { reason: "no_compaction_progress", firstKeptEntryId });
+        ctx.ui?.notify?.(
+          "blackhole: compaction deferred; raw tail and summary are unchanged.",
+          "info",
+        );
+        omRuntime.lastCompactCancelled = true;
+        return { cancel: true };
+      }
       const window =
         ctx.model && Number.isFinite(ctx.model.contextWindow) && ctx.model.contextWindow > 0
           ? effectiveContextWindow(ctx.model)

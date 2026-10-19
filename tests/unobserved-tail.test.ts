@@ -1,5 +1,6 @@
 import { describe, expect, test } from "vitest";
-import { buildOwnCut } from "../src/hooks/before-compact.js";
+import { buildOwnCut, unobservedCompactionState } from "../src/hooks/before-compact.js";
+import { Runtime } from "../src/om/runtime.js";
 import {
   observation,
   observationsRecordedEntry,
@@ -20,6 +21,46 @@ const history = () => [
   rawMessage("m5", "latest request"),
 ];
 
+describe("unobserved compaction state", () => {
+  const config = new Runtime().config;
+  const entries = [...history(), covered()];
+  const state = unobservedCompactionState(entries, config);
+
+  test("ignores raw growth after the coverage cut", () => {
+    expect(unobservedCompactionState([...entries, rawMessage("m6", "more work")], config)).toBe(
+      state,
+    );
+  });
+
+  test("tracks changes to config", () => {
+    expect(unobservedCompactionState(entries, { ...config, compactAfterTokens: 1 })).not.toBe(
+      state,
+    );
+  });
+
+  test("tracks new OM entries without a change in coverage", () => {
+    const followUp = { ...covered(), id: "om2" };
+    expect(unobservedCompactionState([...entries, followUp], config)).not.toBe(state);
+  });
+
+  test("tracks a compaction that kept the same cut", () => {
+    const compacted = [...entries, compactionEntry("c1", { firstKeptEntryId: "m3" })];
+    expect(unobservedCompactionState(compacted, config)).not.toBe(state);
+  });
+
+  test("tracks a change to the cut with the same entry IDs", () => {
+    expect(unobservedCompactionState([...history(), covered("m3")], config)).not.toBe(state);
+  });
+
+  test("records the cancellation reason when there is nothing to cut", () => {
+    expect(JSON.parse(unobservedCompactionState([], config))).toEqual([
+      "no_live_messages",
+      [],
+      config,
+    ]);
+  });
+});
+
 describe("unobserved tail", () => {
   test("selects covered messages past an undelivered assistant entry", () => {
     const entries = [
@@ -34,6 +75,25 @@ describe("unobserved tail", () => {
       selectedIds: ["aborted", "m1", "m2"],
     });
   });
+  test("keeps Pi's recent tail when its cut precedes completed coverage", () => {
+    expect(buildOwnCut([...history(), covered()], "m2", "unobserved")).toMatchObject({
+      firstKeptEntryId: "m2",
+      selectedIds: ["m1"],
+    });
+  });
+
+  test.each([
+    { overflow: false, firstKeptEntryId: "m1" },
+    { overflow: true, firstKeptEntryId: "m3" },
+  ])(
+    "chooses $firstKeptEntryId with an early Pi cut (overflow: $overflow)",
+    ({ overflow, firstKeptEntryId }) => {
+      expect(
+        buildOwnCut([...history(), covered()], "m1", "unobserved", { overflow }),
+      ).toMatchObject({ firstKeptEntryId });
+    },
+  );
+
   test("cuts only completed OM coverage, not Pi's later cut", () => {
     expect(buildOwnCut([...history(), covered()], "m5", "unobserved")).toMatchObject({
       ok: true,
@@ -66,7 +126,7 @@ describe("unobserved tail", () => {
       ),
     ).toMatchObject({ ok: true, firstKeptEntryId: "m5", selectedIds: [] });
   });
-  test("backs up to user turn rather than splitting tool call/result", () => {
+  test("backs up to the tool call rather than splitting it from its result", () => {
     const entries = history();
     entries[1] = rawMessage("m2", "", {
       message: {
@@ -84,8 +144,8 @@ describe("unobserved tail", () => {
     });
     expect(buildOwnCut([...entries, covered()], "m5", "unobserved")).toMatchObject({
       ok: true,
-      firstKeptEntryId: "m1",
-      selectedIds: [],
+      firstKeptEntryId: "m2",
+      selectedIds: ["m1"],
     });
   });
   test("unanchored facts do not count as completed coverage", () => {
@@ -146,7 +206,7 @@ test("a user message inside an unfinished tool interaction is not a safe cut", (
     covered(),
   ];
   expect(buildOwnCut(entries, "m3", "unobserved")).toMatchObject({
-    firstKeptEntryId: "m1",
-    selectedIds: [],
+    firstKeptEntryId: "m2",
+    selectedIds: ["m1"],
   });
 });

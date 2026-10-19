@@ -541,13 +541,19 @@ describe("coalescing and follow-up bounds", () => {
   test("drains a below-threshold remainder after a bounded pass without a new event", async () => {
     const f = makeSchedulingFixture({ observeAfterTokens: 500 });
     f.runtime.config.observerChunkMaxTokens = 350;
-    f.entries.push(...Array.from({ length: 5 }, (_, i) => rawMessage(`source-${i}`, "x".repeat(1200))));
+    f.entries.push(
+      ...Array.from({ length: 5 }, (_, i) => rawMessage(`source-${i}`, "x".repeat(1200))),
+    );
 
     f.fireTurnEnd();
     await vi.waitFor(() => expect(f.runtime.consolidationInFlight).toBe(false));
 
     expect(agents.runObserver.mock.calls.map(([input]) => input.allowedSourceEntryIds)).toEqual([
-      ["source-0"], ["source-1"], ["source-2"], ["source-3"], ["source-4"],
+      ["source-0"],
+      ["source-1"],
+      ["source-2"],
+      ["source-3"],
+      ["source-4"],
     ]);
   });
 

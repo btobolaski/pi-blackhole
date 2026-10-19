@@ -90,10 +90,10 @@ Enable with `debugLog: true` → `~/.pi/agent/pi-blackhole/debug.ndjson`. The ev
 
 | Event | Meaning |
 |---|---|
-| `agent_end` (event) | Settled-path evaluation started. Its skips emit as **`compaction_trigger.skip`** (no `agent_end.skip` event exists) with `reason`: config guards, `compactInFlight`, `below_threshold`, `mid_run_retry_backoff`, `not_eligible` |
-| `turn_end.skip` | Mid-run evaluation skipped; same gate family plus `midRunCompaction_off`, `active_run_aborted`, `inline_retry_backoff`, `inline_adapter_unsupported` |
+| `agent_end` (event) | Settled-path evaluation started. Its skips emit as **`compaction_trigger.skip`** (no `agent_end.skip` event exists) with `reason`: config guards, `compactInFlight`, `below_threshold`, `mid_run_retry_backoff`, `not_eligible`, `no_compaction_progress` |
+| `turn_end.skip` | Mid-run evaluation skipped; same gate family plus `midRunCompaction_off`, `active_run_aborted`, `inline_retry_backoff`, `inline_adapter_unsupported`, `no_compaction_progress` |
 | `threshold_reached` | Pressure crossed (settled path carries `tokens`/`sessionId`/`hasUI`; mid-run carries `tokens`/`threshold`/`mode`/`nonPersisted`) |
-| `scheduled` / `microtask.*` | Settled path: deferral armed; `idle_check`, `session_check`, `recheck_tokens`, `bail` (`aborted_agent_start`, `session_changed`, `pressure_relieved`, `not_eligible`, **`stale_ctx`**) |
+| `scheduled` / `microtask.*` | Settled path: deferral armed; `idle_check`, `session_check`, `recheck_tokens`, `bail` (`aborted_agent_start`, `session_changed`, `pressure_relieved`, `not_eligible`, `no_compaction_progress`, **`stale_ctx`**) |
 | `calling_compact` / `onComplete` / `onError` | `ctx.compact()` lifecycle |
 | `inline_complete` / `inline_error` / `inline_adapter_unavailable` | Inline attempt lifecycle |
 

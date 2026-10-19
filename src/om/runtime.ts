@@ -189,6 +189,8 @@ export class Runtime {
    */
   sizeSkippedInCycle: Set<string> = new Set();
   compactInFlight = false;
+  /** Inputs at the last proven observation-limited no-op compaction. */
+  unobservedCompactionNoProgress: string | undefined = undefined;
   compactHookInFlight = false;
   /** AbortController for the pending auto-compaction wait loop, or null if none.
    * Set when handleAgentEnd schedules a wait; cleared on abort, success, or terminal bail.
@@ -295,10 +297,13 @@ export class Runtime {
   // invalidates it. It grants exactly one re-entry through the launch policy —
   // not an automatic retry loop.
   // false means the latest trigger was ineligible and also stops idle catch-up.
-  private pendingConsolidationRecheck: {
-    generation: RuntimeGeneration;
-    run: (drainObserver?: boolean) => void;
-  } | null | false = null;
+  private pendingConsolidationRecheck:
+    | {
+        generation: RuntimeGeneration;
+        run: (drainObserver?: boolean) => void;
+      }
+    | null
+    | false = null;
   // Set synchronously at session_shutdown entry, before the dedicated
   // bounded shutdown observation runs, so a coalesced recheck can never race
   // it (the shutdown observer does not set the busy flag). Cleared by the
@@ -346,6 +351,7 @@ export class Runtime {
     // repeats keep the collection (per-run reset stays on agent_start).
     if (this.sessionIdentity !== sessionIdentity) this.resetNoticeGate();
     if (this.sessionIdentity !== undefined && this.sessionIdentity !== sessionIdentity) {
+      this.unobservedCompactionNoProgress = undefined;
       this.lifecycleController.abort();
       this.lifecycleController = new AbortController();
       this.generation += 1;
@@ -515,6 +521,7 @@ export class Runtime {
    */
   dispose(): void {
     if (this.disposed) return;
+    this.unobservedCompactionNoProgress = undefined;
     this.disposed = true;
     this.generation += 1;
     this.lifecycleController.abort();
@@ -836,7 +843,6 @@ export class Runtime {
         apiKey: (auth.apiKey as string) ?? "",
         headers: auth.headers as Record<string, string> | undefined,
         env: (auth as any).env as Record<string, string> | undefined,
-
       };
     }
 
@@ -913,7 +919,6 @@ export class Runtime {
         apiKey: (auth.apiKey as string) ?? "",
         headers: auth.headers as Record<string, string> | undefined,
         env: (auth as any).env as Record<string, string> | undefined,
-
       };
     }
 

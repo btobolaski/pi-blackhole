@@ -98,7 +98,14 @@ const chargedUsage: Usage = {
   cacheRead: 3,
   cacheWrite: 2,
   totalTokens: 23,
-  cost: { input: 0.01, output: 0.02, cacheRead: 0, cacheWrite: 0, total: 0.03, totalFromProvider: true },
+  cost: {
+    input: 0.01,
+    output: 0.02,
+    cacheRead: 0,
+    cacheWrite: 0,
+    total: 0.03,
+    totalFromProvider: true,
+  },
 };
 
 function billedMessage(model: string, stopReason: "stop" | "error"): AssistantMessage {
@@ -506,8 +513,22 @@ describe("stage entry attribution", () => {
     );
 
     expect(appendUsage.mock.calls).toEqual([
-      [{ kind: "blackhole-observer", provider: "openrouter", model: "failed-model-routed", usage: chargedUsage }],
-      [{ kind: "blackhole-observer", provider: "openrouter", model: "fallback-model-routed", usage: chargedUsage }],
+      [
+        {
+          kind: "blackhole-observer",
+          provider: "openrouter",
+          model: "failed-model-routed",
+          usage: chargedUsage,
+        },
+      ],
+      [
+        {
+          kind: "blackhole-observer",
+          provider: "openrouter",
+          model: "fallback-model-routed",
+          usage: chargedUsage,
+        },
+      ],
     ]);
 
     const appended = appendEntry.mock.calls[0];

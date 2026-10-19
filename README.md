@@ -131,7 +131,7 @@ Manual mode is the maintainer's daily driver: workers still run, but observation
 
 #### Who owns the compaction?
 
-With the default `compactionEngine: "blackhole"`, blackhole's `session_before_compact` hook owns every compaction Pi initiates — threshold auto-compact, overflow recovery, and `/compact` — replacing Pi's LLM summarizer with the deterministic pipeline. The only exception is defensive: if both the VCC summary and the OM projection come up empty (a pathological all-noise transcript), blackhole declines and Pi's native summarizer runs, so you never get a context-free replacement. With `compactionEngine: "pi-default"`, `compaction: "manual"`, or `compaction: "off"`, Pi handles everything except explicit `/blackhole` — and its native summarizer then runs on the active session model, never an OM worker model (`sessionFallback` and OM cooldowns do not apply to that call). See [`docs/CONFIG.md` → `compactionEngine`](docs/CONFIG.md#compactionengine) for the full interaction matrix.
+With the default `compactionEngine: "blackhole"`, blackhole's `session_before_compact` hook owns every compaction Pi initiates — threshold auto-compact, overflow recovery, and `/compact` — replacing Pi's LLM summarizer with the deterministic pipeline. The only exception is defensive: if both the VCC summary and the OM projection come up empty (a pathological all-noise transcript), blackhole declines and Pi's native summarizer runs, so you never get a context-free replacement. With `compactionEngine: "pi-default"`, `compaction: "manual"`, or `compaction: "off"`, Pi handles everything except explicit `/blackhole` — and its native summarizer then runs on the active session model, never an OM worker model (`sessionFallback` does not apply to that call). See [`docs/CONFIG.md` → `compactionEngine`](docs/CONFIG.md#compactionengine) for the full interaction matrix.
 
 ### How does `/blackhole` compare to `/compact`?
 
@@ -144,9 +144,9 @@ With the default `compactionEngine: "blackhole"`, blackhole's `session_before_co
 
 ### Unobserved raw tail (opt-in)
 
-`tailBehavior: "unobserved"` retains original messages after trustworthy completed OM observation coverage, backing up to a complete user turn to avoid splitting tool interactions. Missing, invalid or disconnected coverage retains extra original history. Compaction and VCC never advance OM coverage. Pending observer input remains the original branch, including across restart and repeated compactions; no blocking observer flush is added.
+`tailBehavior: "unobserved"` keeps both Pi's recent tail and all original messages after trustworthy completed OM observation coverage. It can cut inside a user turn but must keep tool calls with their results. Missing, invalid or disconnected coverage retains extra original history. Compaction and VCC never advance OM coverage. Pending observer input remains the original branch, including across restart and repeated compactions; no blocking observer flush is added.
 
-The default remains `"minimal"`; `"pi-default"` is unchanged. This mode does not truncate retained tool outputs. If the raw tail plus summary cannot fit the model context minus Pi's `reserveTokens`, capacity is unknown, or no useful summary exists, Blackhole defers compaction rather than dropping the tail or invoking native summarization. Overflow recovery is the exception: after its tool-safe intra-turn cut, an empty unobserved selection retries in-house with the minimal tail cut (Pi's split-turn boundary, or compact-all when Pi offers none), and only if that cannot progress yields to Pi's native summarizer so the same oversized request is not retried unchanged. Token estimates are not a provider acceptance guarantee.
+The default remains `"minimal"`; `"pi-default"` is unchanged. This mode does not truncate retained tool outputs. If the raw tail plus summary cannot fit the model context minus Pi's `reserveTokens`, capacity is unknown, or no useful summary exists, Blackhole defers compaction rather than dropping the tail or invoking native summarization. Overflow recovery is the exception: if neither the recent-tail cut nor the observation-limited tool-safe cut can make progress, Blackhole retries in-house with the minimal tail cut (Pi's split-turn boundary, or compact-all when Pi offers none), and only if that cannot progress yields to Pi's native summarizer so the same oversized request is not retried unchanged. Token estimates are not a provider acceptance guarantee.
 
 ### Reusable VCC pressure fallback (opt-in)
 
@@ -287,21 +287,21 @@ Use `recall` with an id to retrieve original context.
 <details>
 <summary>Feature comparison</summary>
 
-|                                             | pi-blackhole | pi-vcc | pi-obs-memory | Pi default |
-| ------------------------------------------- | ------------ | ------ | ------------- | ---------- |
-| Algorithmic compaction (no LLM cost)        | ✓            | ✓      | —             | —          |
-| Deterministic output                        | ✓            | ✓      | —             | —          |
-| Structured summary sections                 | ✓            | ✓      | —             | —          |
-| Observations + reflections                  | ✓            | —      | ✓             | —          |
-| Context survives across compactions         | ✓            | —      | ✓             | —          |
-| Background memory workers                   | ✓            | —      | ✓             | —          |
-| Searchable history after compaction         | ✓            | ✓      | partial       | —          |
-| Per-worker model config                     | ✓            | —      | —             | —          |
-| Fallback model chains | ✓            | —      | —             | —          |
-| Manual flush mode (`compaction: "manual"`)  | ✓            | —      | —             | —          |
-| Memory toggle (`/blackhole om-off`)         | ✓            | —      | —             | —          |
-| Unified single-file config                  | ✓            | —      | —             | —          |
-| Per-session pending state                   | ✓            | —      | —             | —          |
+|                                            | pi-blackhole | pi-vcc | pi-obs-memory | Pi default |
+| ------------------------------------------ | ------------ | ------ | ------------- | ---------- |
+| Algorithmic compaction (no LLM cost)       | ✓            | ✓      | —             | —          |
+| Deterministic output                       | ✓            | ✓      | —             | —          |
+| Structured summary sections                | ✓            | ✓      | —             | —          |
+| Observations + reflections                 | ✓            | —      | ✓             | —          |
+| Context survives across compactions        | ✓            | —      | ✓             | —          |
+| Background memory workers                  | ✓            | —      | ✓             | —          |
+| Searchable history after compaction        | ✓            | ✓      | partial       | —          |
+| Per-worker model config                    | ✓            | —      | —             | —          |
+| Fallback model chains                      | ✓            | —      | —             | —          |
+| Manual flush mode (`compaction: "manual"`) | ✓            | —      | —             | —          |
+| Memory toggle (`/blackhole om-off`)        | ✓            | —      | —             | —          |
+| Unified single-file config                 | ✓            | —      | —             | —          |
+| Per-session pending state                  | ✓            | —      | —             | —          |
 
 </details>
 
@@ -350,7 +350,7 @@ What blackhole adds and reworks on top:
 - **Memory toggle** (`/blackhole om-off` / `/blackhole om-on`) — disable the memory layer without uninstalling.
 - **Per-session pending state** — isolated per-session JSON files, no cross-session contamination.
 - **Custom provider bridge** — consolidation agents loaded via jiti can still use provider stream functions registered by other extensions.
-- **Per-cause cooldowns** — transient network/overload failures cool for minutes, quota/config failures for the configured hours, and content refusals skip only the current stage; fallbacks are tried automatically and the 30-second retry gate prevents spam.
+- **Worker retry gate** — model failures last only for the current stage; a 30-second gate limits retries after consolidation cannot proceed.
 - **Improved observer/reflector/dropper prompts** — each heavily customized with detailed extraction rules, relevance guidance, and error handling.
 - **OM-recall coupling** — refs and search results can surface related observations and reflections; sticky `mN` aliases make memory refs stable across compactions.
 - **Thinking level support** — per-model `thinking` field for reasoning effort control, including `max` where supported by the provider.

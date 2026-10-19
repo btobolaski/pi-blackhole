@@ -632,7 +632,12 @@ describe("Config with model IDs containing slashes and colons", () => {
 
   it("ignores legacy cooldown options", async () => {
     writeConfig({
-      observerModel: { provider: "openrouter", id: "model", cooldownHours: 12, cooldownMinutesTransient: 15 },
+      observerModel: {
+        provider: "openrouter",
+        id: "model",
+        cooldownHours: 12,
+        cooldownMinutesTransient: 15,
+      },
     });
     const { loadUnifiedConfig } = await import("../src/core/unified-config.js");
     const config = loadUnifiedConfig(testDir);

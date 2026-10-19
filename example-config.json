@@ -4,7 +4,6 @@
   "_new_keys": "compaction, compactionEngine, compactionSummaryMode, tailBehavior, sessionFallback — new config surface",
   "_renamed": "was example-config-v2.json; old example-config.json → example-config-old.json",
 
-
   "compaction": "auto",
   "compactionEngine": "blackhole",
   "compactionSummaryMode": "default",
@@ -24,7 +23,6 @@
     "provider": "openrouter",
     "id": "google/gemma-4-31b-it:free",
     "thinking": "low"
-
   },
 
   "observerModel": {
@@ -32,7 +30,6 @@
     "provider": "openrouter",
     "id": "qwen/qwen3-next-80b-a3b-instruct:free",
     "thinking": "low"
-
   },
   "observerFallbackModels": [
     {
@@ -40,14 +37,12 @@
       "provider": "ollama",
       "id": "gemma4:31b-cloud",
       "thinking": "off"
-
     },
     {
       "_comment": "Observer fallback 2: Gemma 4 31B via OpenRouter free tier.",
       "provider": "openrouter",
       "id": "google/gemma-4-31b-it:free",
       "thinking": "off"
-
     }
   ],
 
@@ -56,7 +51,6 @@
     "provider": "cerebras",
     "id": "gpt-oss-120b",
     "thinking": "low"
-
   },
   "reflectorFallbackModels": [
     {
@@ -64,14 +58,12 @@
       "provider": "zai",
       "id": "glm-4.7",
       "thinking": "low"
-
     },
     {
       "_comment": "Reflector fallback 2: GPT OSS 120B via OpenRouter free tier.",
       "provider": "openrouter",
       "id": "openai/gpt-oss-120b:free",
       "thinking": "low"
-
     }
   ],
 
@@ -80,7 +72,6 @@
     "provider": "cerebras",
     "id": "gpt-oss-120b",
     "thinking": "off"
-
   },
   "dropperFallbackModels": [
     {
@@ -88,14 +79,12 @@
       "provider": "zai",
       "id": "glm-4.7",
       "thinking": "low"
-
     },
     {
       "_comment": "Dropper fallback 2: GPT OSS 120B via OpenRouter free tier.",
       "provider": "openrouter",
       "id": "openai/gpt-oss-120b:free",
       "thinking": "low"
-
     }
   ],
 

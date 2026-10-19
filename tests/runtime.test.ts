@@ -343,9 +343,7 @@ describe("Runtime.resolveModel — fallback chain", () => {
         provider: "openrouter",
         id: "primary-model:free",
       },
-      observerFallbackModels: [
-        { provider: "openrouter", id: "fallback-model:free" },
-      ],
+      observerFallbackModels: [{ provider: "openrouter", id: "fallback-model:free" }],
     });
 
     const { Runtime } = await import("../src/om/runtime.js");
