@@ -378,12 +378,15 @@ describe("headless coalesced recheck errors", () => {
       f.entries.push(bigSource("final-1"));
       f.fireTurnEnd();
       const errorMessage = stale ? "extension ctx is stale" : "headless recheck branch failure";
-      const getBranch = vi.spyOn(f.ctx.sessionManager, "getBranch").mockImplementationOnce(() => {
+      let rechecks = 0;
+      vi.spyOn(f.ctx.sessionManager, "getBranch").mockImplementation(() => {
+        if (f.runtime.consolidationInFlight) return f.entries;
+        rechecks++;
         throw new Error(errorMessage);
       });
       releaseDropper();
       await pipeline;
-      expect(getBranch).toHaveBeenCalledTimes(1);
+      expect(rechecks).toBe(1);
       expect(f.runtime.consolidationInFlight).toBe(false);
 
       flushDebugLog();
@@ -535,7 +538,46 @@ describe("coalescing and follow-up bounds", () => {
     expect(f.runtime.getCursor("observer")).toEqual({ entryId: "final-1", state: "recorded" });
   });
 
-  test("finishing with work still due and no deferred trigger starts no pipeline", async () => {
+  test("drains a below-threshold remainder after a bounded pass without a new event", async () => {
+    const f = makeSchedulingFixture({ observeAfterTokens: 500 });
+    f.runtime.config.observerChunkMaxTokens = 350;
+    f.entries.push(...Array.from({ length: 5 }, (_, i) => rawMessage(`source-${i}`, "x".repeat(1200))));
+
+    f.fireTurnEnd();
+    await vi.waitFor(() => expect(f.runtime.consolidationInFlight).toBe(false));
+
+    expect(agents.runObserver.mock.calls.map(([input]) => input.allowedSourceEntryIds)).toEqual([
+      ["source-0"], ["source-1"], ["source-2"], ["source-3"], ["source-4"],
+    ]);
+  });
+
+  test.each(["reflector failure", "session change"] as const)(
+    "does not schedule observer catch-up after a %s",
+    async (reason) => {
+      const f = makeSchedulingFixture({ reflectAfterTokens: 1, useRealResolveModel: true });
+      f.entries.push(bigSource("covered"));
+      const catchUp = vi.spyOn(f.runtime, "requestObserverCatchUp");
+      agents.runReflector.mockImplementationOnce(async () => {
+        f.entries.push(bigSource("remaining"));
+        if (reason === "session change") {
+          f.fireSessionStart("next-session");
+          return { reflections: [] };
+        }
+        throw new Error("HTTP 503 Service Unavailable");
+      });
+
+      f.fireTurnEnd();
+      await vi.waitFor(() => expect(agents.runReflector).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(f.runtime.consolidationInFlight).toBe(false));
+
+      expect({
+        requests: catchUp.mock.calls.length,
+        runs: agents.runObserver.mock.calls.length,
+      }).toEqual({ requests: 0, runs: 1 });
+    },
+  );
+
+  test("finishing with work still due continues catch-up without a deferred trigger", async () => {
     const f = makeSchedulingFixture({ reflectAfterTokens: 1 });
     f.entries.push(bigSource("big-1"));
     const releaseDropper = f.holdDropper();
@@ -543,13 +585,12 @@ describe("coalescing and follow-up bounds", () => {
     f.fireTurnEnd();
     await vi.waitFor(() => expect(agents.runDropper).toHaveBeenCalledTimes(1));
 
-    // The transcript crosses the threshold while busy, but no lifecycle
-    // trigger fires — completion alone must not start another pipeline.
+    // No lifecycle trigger fires for the new transcript.
     f.entries.push(bigSource("final-1"));
 
     releaseDropper();
     await vi.waitFor(() => expect(f.runtime.consolidationInFlight).toBe(false));
-    expect(agents.runObserver).toHaveBeenCalledTimes(1);
+    expect(f.runtime.getCursor("observer")?.entryId).toBe("final-1");
   });
 
   test("stops after a no-progress follow-up until another trigger", async () => {

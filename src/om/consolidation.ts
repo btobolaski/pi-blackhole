@@ -678,27 +678,34 @@ function rememberCoalescedRecheck(pi: ExtensionAPI, runtime: Runtime, ctx: Conso
     modelRegistry: ctx.modelRegistry,
     sessionManager: ctx.sessionManager,
   };
-  runtime.requestConsolidationRecheck(generation, () => {
-    try {
-      maybeLaunchConsolidation(pi, runtime, detachedCtx);
-    } catch (error) {
-      // Stale host contexts are the expected end of a superseded session;
-      // anything else is reported like any other background failure.
-      if (isStaleExtensionContextError(error)) return;
-      debugLog(
-        "consolidation.recheck_error",
-        { errorMessage: String(error) },
-        runtime.config.debugLog === true,
-      );
-      if (detachedCtx.hasUI && detachedCtx.ui) {
-        try {
-          detachedCtx.ui.notify(`Observational memory: ${String(error)}`, "warning");
-        } catch {
-          // Stale extension context — harmless.
-        }
+  runtime.requestConsolidationRecheck(generation, (drainObserver) =>
+    recheckConsolidation(pi, runtime, detachedCtx, drainObserver),
+  );
+}
+
+function recheckConsolidation(
+  pi: ExtensionAPI,
+  runtime: Runtime,
+  ctx: ConsolidationCtx,
+  drainObserver?: boolean,
+): void {
+  try {
+    maybeLaunchConsolidation(pi, runtime, ctx, drainObserver);
+  } catch (error) {
+    if (isStaleExtensionContextError(error)) return;
+    debugLog(
+      "consolidation.recheck_error",
+      { errorMessage: String(error) },
+      runtime.config.debugLog === true,
+    );
+    if (ctx.hasUI && ctx.ui) {
+      try {
+        ctx.ui.notify(`Observational memory: ${String(error)}`, "warning");
+      } catch {
+        // Stale extension context — harmless.
       }
     }
-  });
+  }
 }
 
 export function registerConsolidationTrigger(pi: ExtensionAPI, runtime: Runtime): void {
@@ -774,7 +781,12 @@ function validateCursors(entries: Entry[], runtime: Runtime): void {
   }
 }
 
-function maybeLaunchConsolidation(pi: ExtensionAPI, runtime: Runtime, ctx: ConsolidationCtx): void {
+function maybeLaunchConsolidation(
+  pi: ExtensionAPI,
+  runtime: Runtime,
+  ctx: ConsolidationCtx,
+  drainObserver = false,
+): void {
   runtime.ensureConfig(ctx.cwd, (msg) => ctx.ui?.notify?.(msg, "warning"));
   // Shutdown owns its own bounded observation attempt (if any): no regular
   // consolidation may launch or stay remembered in the shutdown window.
@@ -852,7 +864,8 @@ function maybeLaunchConsolidation(pi: ExtensionAPI, runtime: Runtime, ctx: Conso
   // In manual mode, the branch has no OM markers — pending state provides
   // pool fullness and new‑data visibility for reflector/dropper checks.
   const pending = isManualMode(runtime.config) ? readPendingState(sessionId) : undefined;
-  if (!anyStageDue(entries, runtime, pending)) return;
+  const backlog = drainObserver && sourceEntriesAfter(entries, observerStartIndex(entries, runtime)).length > 0;
+  if (!backlog && !anyStageDue(entries, runtime, pending)) return;
 
   // Capture the generation at launch time so we can detect session changes
   // mid-pipeline and abort stale work.
@@ -874,7 +887,15 @@ function maybeLaunchConsolidation(pi: ExtensionAPI, runtime: Runtime, ctx: Conso
       { enabled: runtime.config.debugLog === true, cwd: ctx.cwd, runId },
       async () => {
         if (!runtime.isGenerationActive(generation)) return;
-        await runConsolidationPipeline(pi, runtime, consolidationCtx, generation);
+        const before = observerStartIndex(consolidationCtx.sessionManager.getBranch() as Entry[], runtime);
+        const outcome = await runConsolidationPipeline(pi, runtime, consolidationCtx, generation, backlog);
+        if (outcome === "abort" || !runtime.isGenerationActive(generation)) return;
+        const entries = consolidationCtx.sessionManager.getBranch() as Entry[];
+        const after = observerStartIndex(entries, runtime);
+        if (after <= before || sourceEntriesAfter(entries, after).length === 0) return;
+        runtime.requestObserverCatchUp(generation, (drain) =>
+          recheckConsolidation(pi, runtime, consolidationCtx, drain),
+        );
       },
     ),
   );
@@ -887,8 +908,9 @@ export async function runConsolidationPipeline(
   runtime: Runtime,
   ctx: ConsolidationCtx,
   generation: RuntimeGeneration,
-): Promise<void> {
-  if (!runtime.isGenerationActive(generation)) return;
+  drainObserver = false,
+): Promise<StageOutcome> {
+  if (!runtime.isGenerationActive(generation)) return "abort";
   const resolveModel = makeModelResolver(runtime, ctx, generation);
 
   runtime.consolidationPhase = "observer";
@@ -897,14 +919,14 @@ export async function runConsolidationPipeline(
   runtime.sizeSkippedInCycle.clear();
   runtime.resolveFailureNotified = false;
   try {
-    const observerOutcome = await runObserverStage(pi, runtime, ctx, generation, resolveModel);
-    if (!runtime.isGenerationActive(generation) || observerOutcome === "abort") return;
+    const observerOutcome = await runObserverStage(pi, runtime, ctx, generation, resolveModel, drainObserver);
+    if (!runtime.isGenerationActive(generation) || observerOutcome === "abort") return "abort";
   } catch (error) {
-    if (!runtime.isGenerationActive(generation)) return;
+    if (!runtime.isGenerationActive(generation)) return "abort";
     debugLog("observer.error", {
       errorMessage: runtime.recordConsolidationStageError(ctx, "observer", error),
     });
-    return;
+    return "abort";
   }
 
   runtime.consolidationPhase = "reflector";
@@ -915,13 +937,13 @@ export async function runConsolidationPipeline(
   let reflectorResult: ReflectorStageResult;
   try {
     reflectorResult = await runReflectorStage(pi, runtime, ctx, generation, resolveModel);
-    if (!runtime.isGenerationActive(generation) || reflectorResult.outcome === "abort") return;
+    if (!runtime.isGenerationActive(generation) || reflectorResult.outcome === "abort") return "abort";
   } catch (error) {
-    if (!runtime.isGenerationActive(generation)) return;
+    if (!runtime.isGenerationActive(generation)) return "abort";
     debugLog("reflector.error", {
       errorMessage: runtime.recordConsolidationStageError(ctx, "reflector", error),
     });
-    return;
+    return "abort";
   }
 
   runtime.consolidationPhase = "dropper";
@@ -929,8 +951,9 @@ export async function runConsolidationPipeline(
   runtime.turnCapSkippedInCycle.clear();
   runtime.sizeSkippedInCycle.clear();
   runtime.resolveFailureNotified = false;
+  let dropperOutcome: StageOutcome;
   try {
-    await runDropperStage(
+    dropperOutcome = await runDropperStage(
       pi,
       runtime,
       ctx,
@@ -940,11 +963,14 @@ export async function runConsolidationPipeline(
       reflectorResult.effectiveReflectionCoverageId,
     );
   } catch (error) {
-    if (!runtime.isGenerationActive(generation)) return;
+    if (!runtime.isGenerationActive(generation)) return "abort";
     debugLog("dropper.error", {
       errorMessage: runtime.recordConsolidationStageError(ctx, "dropper", error),
     });
+    dropperOutcome = "abort";
   }
+
+  if (!runtime.isGenerationActive(generation)) return "abort";
 
   // Flush cursors to pending file after all stages complete (non‑blocking)
   let sessionId: string;
@@ -953,7 +979,7 @@ export async function runConsolidationPipeline(
   } catch (error) {
     if (isStaleExtensionContextError(error)) {
       debugLog("pipeline.stale_ctx", { error: String(error) });
-      return;
+      return "abort";
     }
     throw error;
   }
@@ -964,6 +990,7 @@ export async function runConsolidationPipeline(
     reflector: c.reflector ?? null,
     dropper: c.dropper ?? null,
   });
+  return dropperOutcome;
 }
 
 // ── Kept-close error handling (observer + reflector) ─────────────────────────

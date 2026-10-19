@@ -294,10 +294,11 @@ export class Runtime {
   // made for; a fresh launch, session change, disposal or shutdown
   // invalidates it. It grants exactly one re-entry through the launch policy —
   // not an automatic retry loop.
+  // false means the latest trigger was ineligible and also stops idle catch-up.
   private pendingConsolidationRecheck: {
     generation: RuntimeGeneration;
-    run: () => void;
-  } | null = null;
+    run: (drainObserver?: boolean) => void;
+  } | null | false = null;
   // Set synchronously at session_shutdown entry, before the dedicated
   // bounded shutdown observation runs, so a coalesced recheck can never race
   // it (the shutdown observer does not set the busy flag). Cleared by the
@@ -1137,7 +1138,10 @@ export class Runtime {
    *  request is dropped unless its captured generation is still active; the
    *  finishing pipeline consumes it after its cleanup and re-runs `run` once.
    *  A request remembered during shutdown suppression is never stored. */
-  requestConsolidationRecheck(generation: RuntimeGeneration, run: () => void): void {
+  requestConsolidationRecheck(
+    generation: RuntimeGeneration,
+    run: (drainObserver?: boolean) => void,
+  ): void {
     if (this.consolidationShutdownSuppressed) return;
     if (!this.isGenerationActive(generation)) return;
     this.pendingConsolidationRecheck = { generation, run };
@@ -1145,7 +1149,15 @@ export class Runtime {
 
   /** Invalidate the remembered recheck (latest-trigger context decides). */
   cancelPendingConsolidationRecheck(): void {
-    this.pendingConsolidationRecheck = null;
+    this.pendingConsolidationRecheck = false;
+  }
+
+  requestObserverCatchUp(generation: RuntimeGeneration, resume: (drain: boolean) => void): void {
+    const pending = this.pendingConsolidationRecheck;
+    if (pending === false) return;
+    // Reuse the latest trigger's context, or the finishing run's if Pi is idle.
+    const run = pending?.run ?? resume;
+    this.requestConsolidationRecheck(generation, () => run(true));
   }
 
   /** True between session_shutdown and the next session_start: no regular

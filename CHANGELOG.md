@@ -8,6 +8,7 @@
 ### Fixed
 
 - Recall never falls back to abandoned branches when the active lineage is empty or unavailable.
+- The observer keeps working through its backlog while Pi is idle, including a final batch below the normal trigger threshold.
 - Blackhole status appears below the editor without taking up space in Pi’s footer.
 
 ---

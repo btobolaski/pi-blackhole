@@ -8,7 +8,7 @@ Three background workers run automatically when `memory: true` (default). Each u
 
 ### Observer
 
-Reads conversation since the last observation marker and extracts timestamped facts. Input capped to `observerChunkMaxTokens` as an oldest-first prefix; overflow stays in the backlog and drains in bounded follow-up batches within the same run, so coverage only ever advances over entries the model was shown. Runs most frequently.
+Reads conversation since the last observation marker and extracts timestamped facts. Input capped to `observerChunkMaxTokens` as an oldest-first prefix; overflow stays in the backlog and drains in bounded follow-up batches within a bounded pass, so coverage only ever advances over entries the model was shown. Runs most frequently.
 
 The observer can call `record_observations` multiple times per run to work through a chunk incrementally. Observations include `sourceEntryIds` linking back to the conversation entries they were extracted from.
 
@@ -242,18 +242,20 @@ Setting `observeAfterTokens` above `observerChunkMaxTokens` makes every observat
 
 ### Scheduling and coalesced rechecks
 
-Lifecycle triggers (`agent_start`, `turn_end`) re-enter the launch policy through the same gates. A trigger that arrives while a pipeline is already running is not lost: it is remembered as a single **coalesced recheck** — one runtime-owned slot scoped to the session generation — and the finishing pipeline consumes it after its busy-flag, phase and tracked-promise cleanup, granting exactly one re-evaluation through `anyStageDue()` and the existing retry, configuration and generation gates.
+Lifecycle triggers (`agent_start`, `turn_end`) re-enter the launch policy through the same gates. A trigger that arrives while a pipeline is already running is not lost: it is remembered as a single **coalesced recheck** — one runtime-owned slot scoped to the session generation — and the finishing pipeline consumes it after its busy-flag, phase and tracked-promise cleanup, for one re-evaluation through the existing retry, configuration and generation gates.
 
-- Many busy triggers coalesce into one follow-up; a fresh launch supersedes the slot, so rechecks never cascade.
+- Many busy triggers coalesce into one follow-up. A fresh launch supersedes the slot.
 - The latest trigger context decides: an ineligible context (memory disabled, skipped provider, legacy passive) supersedes and invalidates a remembered request from an earlier one.
 - Content already covered — for example when the active run's in-run drain observed the backlog — consumes the recheck without launching another worker.
-- A no-progress follow-up (e.g. `tool_not_called`) stays stopped until another trigger; pipeline completion alone never relaunches work, so an unusable observer model cannot spin the schedule.
+- A no-progress follow-up (e.g. `tool_not_called`) stays stopped until another trigger. An unusable observer cannot restart the pipeline on its own.
 - A session change or disposal invalidates a remembered request via its captured generation; a new session's request is handed to the follow-up when the old pipeline is still unwinding.
 - There is no hard bound on how much backlog may accumulate while a pipeline is busy — the recheck closes the wake-up gap (the finishing pipeline reconsiders the branch), it does not cap backlog size.
 
 At session shutdown, regular scheduling is suppressed synchronously — before the bounded shutdown observation runs — so a coalesced recheck can never race the shutdown attempt. The next `session_start` (new/resume/fork) clears the suppression and revives normal consolidation.
 
 ### Pipeline execution
+
+Once a bounded observer pass advances coverage, consolidation continues while source entries remain, even when the final batch is below `observeAfterTokens`. Each pass gives the reflector and dropper their normal due checks. Catch-up stops on no progress, a stage abort, shutdown, or loss of session eligibility. It does not wait for another user turn.
 
 `runConsolidationPipeline()` executes stages sequentially:
 
@@ -283,7 +285,7 @@ A model that cannot hold the input is skipped for the rest of the run. A too-sma
 
 When no candidate fits anything, the stage shrinks to the largest resolved window instead of aborting — but only on a pure size-mismatch record; any runtime failure keeps error semantics and aborts exactly as before:
 
-- **Observer** — caps the chunk to the window budget and drains the remainder in bounded follow-up batches within the same run.
+- **Observer** — caps the chunk to the window budget and drains the remainder in bounded follow-up batches within a bounded pass.
 - **Reflector** — partitions new items into fitting batches, validated upfront (a single oversized item aborts before any model call). All batches complete before the single cursor advance; any batch failure voids the run with the cursor unmoved. New reflections travel whole in every batch.
 - **Dropper** — evaluates batches under the same pool-wide pressure numbers, merges the raw proposals, and applies the deterministic ranker + global cap once before the single advance.
 
