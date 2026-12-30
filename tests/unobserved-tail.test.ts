@@ -6,6 +6,7 @@ import {
   observationsRecordedEntry,
   rawMessage,
   compactionEntry,
+  customMessage,
 } from "./fixtures/session.js";
 
 const covered = (id = "m2") =>
@@ -42,6 +43,14 @@ describe("unobserved compaction state", () => {
     const followUp = { ...covered(), id: "om2" };
     expect(unobservedCompactionState([...entries, followUp], config)).not.toBe(state);
   });
+
+  test.each([{ customType: "other.extension" }, {}])(
+    "ignores custom entries that do not belong to OM: %j",
+    (metadata) => {
+      const unrelated = { type: "custom", id: "other", ...metadata };
+      expect(unobservedCompactionState([...entries, unrelated], config)).toBe(state);
+    },
+  );
 
   test("tracks a compaction that kept the same cut", () => {
     const compacted = [...entries, compactionEntry("c1", { firstKeptEntryId: "m3" })];
@@ -93,6 +102,49 @@ describe("unobserved tail", () => {
       ).toMatchObject({ firstKeptEntryId });
     },
   );
+
+  test.each([undefined, "om1"])(
+    "keeps the last message when coverage reaches the live tip (Pi cut: %s)",
+    (piCut) => {
+      expect(buildOwnCut([...history(), covered("m5")], piCut, "unobserved")).toMatchObject({
+        firstKeptEntryId: "m5",
+        selectedIds: ["m1", "m2", "m3", "m4"],
+      });
+    },
+  );
+
+  test("resolves a metadata cut to the next conversation entry", () => {
+    const [first, ...rest] = history();
+    const entries = [first, { id: "meta", type: "model_change" }, ...rest, covered("m5")];
+    expect(buildOwnCut(entries, "meta", "unobserved")).toMatchObject({
+      firstKeptEntryId: "m2",
+      selectedIds: ["m1"],
+    });
+  });
+
+  test("ignores a Pi cut before the active window", () => {
+    const entries = [
+      ...history(),
+      covered("m5"),
+      compactionEntry("c1", { firstKeptEntryId: "m3" }),
+    ];
+    expect(buildOwnCut(entries, "m1", "unobserved")).toMatchObject({
+      firstKeptEntryId: "m5",
+      selectedIds: ["m3", "m4"],
+    });
+  });
+
+  test("a live window with only custom messages has no messages to summarize", () => {
+    const entries = [
+      rawMessage("m1", "already compacted"),
+      customMessage("custom", "visible extension message"),
+      compactionEntry("c1", { firstKeptEntryId: "custom" }),
+    ];
+    expect(buildOwnCut(entries, "custom", "unobserved")).toEqual({
+      ok: false,
+      reason: "no_live_messages",
+    });
+  });
 
   test("cuts only completed OM coverage, not Pi's later cut", () => {
     expect(buildOwnCut([...history(), covered()], "m5", "unobserved")).toMatchObject({

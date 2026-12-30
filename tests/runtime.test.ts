@@ -643,6 +643,64 @@ describe("Consolidation trigger — guards with new config keys", () => {
   });
 });
 
+describe("Runtime — observer catch-up rechecks", () => {
+  it.each([false, true])(
+    "drains using the latest trigger when remembered: %s",
+    async (remember) => {
+      const { Runtime } = await import("../src/om/runtime.js");
+      const runtime = new Runtime();
+      const generation = runtime.captureGeneration("owner");
+      const latest = vi.fn<(drain?: boolean) => void>();
+      const resume = vi.fn<(drain: boolean) => void>();
+
+      await runtime.launchConsolidationTask({ hasUI: false }, "owner", async () => {
+        if (remember) runtime.requestConsolidationRecheck(generation, latest);
+        runtime.requestObserverCatchUp(generation, resume);
+      });
+
+      expect({ latest: latest.mock.calls, resume: resume.mock.calls }).toEqual({
+        latest: remember ? [[true]] : [],
+        resume: remember ? [] : [[true]],
+      });
+    },
+  );
+
+  it.each(["ineligible trigger", "shutdown"] as const)(
+    "does not drain after %s",
+    async (reason) => {
+      const { Runtime } = await import("../src/om/runtime.js");
+      const runtime = new Runtime();
+      const generation = runtime.captureGeneration("owner");
+      const resume = vi.fn();
+
+      await runtime.launchConsolidationTask({ hasUI: false }, "owner", async () => {
+        if (reason === "ineligible trigger") runtime.cancelPendingConsolidationRecheck("owner");
+        else runtime.beginConsolidationShutdownSuppression();
+        runtime.requestObserverCatchUp(generation, resume);
+      });
+
+      expect(resume).not.toHaveBeenCalled();
+    },
+  );
+
+  it("a stale catch-up request does not replace a current recheck", async () => {
+    const { Runtime } = await import("../src/om/runtime.js");
+    const runtime = new Runtime();
+    runtime.startSession("old");
+    const stale = runtime.captureGeneration("old");
+    runtime.startSession("new");
+    const current = runtime.captureGeneration("new");
+    const latest = vi.fn();
+
+    await runtime.launchConsolidationTask({ hasUI: false }, "new", async () => {
+      runtime.requestConsolidationRecheck(current, latest);
+      runtime.requestObserverCatchUp(stale, vi.fn());
+    });
+
+    expect(latest).toHaveBeenCalledExactlyOnceWith();
+  });
+});
+
 describe("Runtime — retry gating", () => {
   it("isConsolidationRetryGated returns false initially", async () => {
     const { Runtime } = await import("../src/om/runtime.js");

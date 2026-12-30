@@ -156,7 +156,7 @@ describe("content refusals", () => {
 });
 
 describe("real provider limit and transient messages", () => {
-  it.each([
+  it.each<[string, string, boolean?]>([
     // Claude Code / Anthropic subscription and API limits
     ["You've hit your weekly limit · resets Mon", "provider_rate_limit"],
     ["You've hit your 5-hour limit · resets at 3pm", "provider_rate_limit"],
@@ -167,7 +167,12 @@ describe("real provider limit and transient messages", () => {
     ["Extra usage is required for long context requests", "provider_rate_limit"],
     ["Server is temporarily limiting requests (not your usage limit)", "provider_transient"],
     // OpenAI API / Codex / ChatGPT plan limits
-    ["You've hit your usage limit. Try again at Apr 30th, 2026 11:21 AM.", "provider_rate_limit"],
+    // The retry-time wording also matches the transient predicate.
+    [
+      "You've hit your usage limit. Try again at Apr 30th, 2026 11:21 AM.",
+      "provider_rate_limit",
+      true,
+    ],
     ["You've reached your usage limit", "provider_rate_limit"],
     ["You have reached your limit", "provider_rate_limit"],
     [
@@ -245,17 +250,19 @@ describe("real provider limit and transient messages", () => {
     ["Your workspace has been restricted", "provider_configuration"],
     ["Your account session expired", "unknown"],
     ["Your account token expired", "unknown"],
-  ])("classifies %s as %s", (message, cause) => {
+  ])("classifies %s as %s", (message, cause, alsoTransient = false) => {
     const error = new Error(message);
-    // Provider wording can match both retryable predicates (e.g. quota with a
-    // retry time). Check priority without requiring exclusive matches.
-    const matches = [
-      ["content_refusal", isContentRefusalError(error)],
-      ["provider_rate_limit", isRateLimitError(error)],
-      ["provider_transient", isTransientProviderError(error)],
-      ["provider_configuration", isDeterministicError(error)],
-    ];
-    expect(matches.find(([, matched]) => matched)?.[0] ?? "unknown").toBe(cause);
+    expect({
+      content_refusal: isContentRefusalError(error),
+      provider_rate_limit: isRateLimitError(error),
+      provider_transient: isTransientProviderError(error),
+      provider_configuration: isDeterministicError(error),
+    }).toEqual({
+      content_refusal: cause === "content_refusal",
+      provider_rate_limit: cause === "provider_rate_limit",
+      provider_transient: cause === "provider_transient" || alsoTransient,
+      provider_configuration: cause === "provider_configuration",
+    });
   });
 
   it.each([

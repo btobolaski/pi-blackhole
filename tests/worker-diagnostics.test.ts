@@ -414,8 +414,8 @@ describe("native Pi worker usage", () => {
 
 describe("stage entry attribution", () => {
   it("attaches the producing model, thinking and usage to an observation entry", async () => {
-    runObserverSpy.mockImplementation(async (args: any) => {
-      args.onUsage?.(callUsage);
+    runObserverSpy.mockImplementation(async ({ onUsage }: { onUsage?: WorkerUsageCallback }) => {
+      onUsage?.(callUsage, billedMessage("diag-model", "stop"));
       return {
         observations: [observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"] })],
       };
@@ -562,8 +562,8 @@ describe("stage entry attribution", () => {
   });
 
   it("logs a stage usage summary for a run that records no entry", async () => {
-    runObserverSpy.mockImplementation(async (args: any) => {
-      args.onUsage?.(callUsage);
+    runObserverSpy.mockImplementation(async ({ onUsage }: { onUsage?: WorkerUsageCallback }) => {
+      onUsage?.(callUsage, billedMessage("diag-model", "stop"));
       return { observations: [], emptyReason: { kind: "tool_not_called" } };
     });
     const entries = [rawMessage("raw-1", "x".repeat(2000))];
@@ -592,8 +592,8 @@ describe("stage entry attribution", () => {
   });
 
   it("attaches the producing model, thinking and usage to a reflection entry", async () => {
-    runReflectorSpy.mockImplementation(async (args: any) => {
-      args.onUsage?.(callUsage);
+    runReflectorSpy.mockImplementation(async ({ onUsage }: { onUsage?: WorkerUsageCallback }) => {
+      onUsage?.(callUsage, billedMessage("diag-model", "stop"));
       return { reflections: [reflection("bbbbbbbbbbbb", ["aaaaaaaaaaaa"])] };
     });
     const prior = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"] });
@@ -654,8 +654,8 @@ describe("stage entry attribution", () => {
   });
 
   it("attaches the producing model, thinking and usage to a drop entry", async () => {
-    runDropperSpy.mockImplementation(async (args: any) => {
-      args.onUsage?.(callUsage);
+    runDropperSpy.mockImplementation(async ({ onUsage }: { onUsage?: WorkerUsageCallback }) => {
+      onUsage?.(callUsage, billedMessage("diag-model", "stop"));
       return ["aaaaaaaaaaaa"];
     });
     const prior = observation("aaaaaaaaaaaa", {

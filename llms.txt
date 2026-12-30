@@ -236,7 +236,7 @@ The interaction matrix:
 `tailBehavior` controls how much stays visible after compaction. Only applies when `compactionEngine: "blackhole"`:
 - `"minimal"` (default) — keep the last user turn, or use Pi's later safe split-turn boundary for an oversized current turn. Everything before the chosen boundary is compiled.
 - `"pi-default"` — gentle: use Pi's `firstKeptEntryId`, respects Pi's `keepRecentTokens` (~20k tokens kept visible).
-- `"unobserved"` — opt-in retention of original history after completed observer coverage; oversized protected tails defer compaction (overflow recovery instead tries a tool-safe intra-turn cut; if it still selects nothing, the minimal tail cut, then Pi's summarizer).
+- `"unobserved"` — keep both Pi's recent tail and the original messages after completed observer coverage. The cut can be inside a user turn but must keep tool calls with their results. On overflow, if Pi's recent tail prevents progress, try the tool-safe coverage cut, then the minimal tail cut, then Pi's summarizer.
 
 `contextPressureFallback` defaults to `"off"`; opt into `"vcc"` to bridge older retained context under pressure while keeping a recent raw suffix, independently of tail policy.
 

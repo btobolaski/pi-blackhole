@@ -296,7 +296,7 @@ export class Runtime {
   // made for; a fresh launch, session change, disposal or shutdown
   // invalidates it. It grants exactly one re-entry through the launch policy —
   // not an automatic retry loop.
-  // false means the latest trigger was ineligible and also stops idle catch-up.
+  // false means the latest trigger for the owning session was ineligible.
   private pendingConsolidationRecheck:
     | {
         generation: RuntimeGeneration;
@@ -304,6 +304,7 @@ export class Runtime {
       }
     | null
     | false = null;
+  private consolidationSessionIdentity: string | undefined;
   // Set synchronously at session_shutdown entry, before the dedicated
   // bounded shutdown observation runs, so a coalesced recheck can never race
   // it (the shutdown observer does not set the busy flag). Cleared by the
@@ -1023,7 +1024,11 @@ export class Runtime {
     this.sizeSkippedInCycle.delete(modelKey({ provider: model.provider, id: model.id }));
   }
 
-  /** Skip a failed or turn-capped model for the rest of the current stage. */
+  /**
+   * Skip a model for the rest of the stage. If there is no model identity to
+   * mark, the caller ends the session fallback attempt directly. Record a
+   * turn-cap skip separately so the notice can identify the limit.
+   */
   skipFailedForCycle(model: ConfiguredModel | undefined, reason?: "turn_cap"): void {
     if (!model || typeof model.provider !== "string" || typeof model.id !== "string") return;
     const key = modelKey({ provider: model.provider, id: model.id });
@@ -1120,14 +1125,20 @@ export class Runtime {
     });
   }
 
-  launchConsolidationTask(ctx: LaunchCtx, work: () => Promise<void>): Promise<void> {
+  launchConsolidationTask(
+    ctx: LaunchCtx,
+    sessionIdentity: string,
+    work: () => Promise<void>,
+  ): Promise<void> {
     // A fresh launch re-evaluates the branch itself, so it supersedes any
     // inherited recheck request — and can never recursively consume one.
     this.pendingConsolidationRecheck = null;
     this.consolidationInFlight = true;
+    this.consolidationSessionIdentity = sessionIdentity;
     this.consolidationPhase = undefined;
     const promise = this.launchTrackedTask(ctx, "consolidation", work, () => {
       this.consolidationInFlight = false;
+      this.consolidationSessionIdentity = undefined;
       this.consolidationPhase = undefined;
       if (this.consolidationPromise === promise) this.consolidationPromise = null;
       // Busy flag, phase and tracked promise are clean: give a coalesced
@@ -1139,21 +1150,31 @@ export class Runtime {
     return promise;
   }
 
-  /** Remember a due trigger that arrived while consolidation was busy. The
-   *  request is dropped unless its captured generation is still active; the
-   *  finishing pipeline consumes it after its cleanup and re-runs `run` once.
-   *  A request remembered during shutdown suppression is never stored. */
+  private ownsConsolidationRecheck(sessionIdentity: string | undefined): boolean {
+    // SDK sessions can emit events without binding extensions (no session_start).
+    // If Pi has since started a new session, that session owns the pending slot.
+    return (this.sessionIdentity ?? this.consolidationSessionIdentity) === sessionIdentity;
+  }
+
+  /** Remember a due trigger from the owning session while consolidation is busy.
+   *  The finishing pipeline runs it once after cleanup. Ignore stale requests
+   *  and requests during shutdown. */
   requestConsolidationRecheck(
     generation: RuntimeGeneration,
     run: (drainObserver?: boolean) => void,
   ): void {
     if (this.consolidationShutdownSuppressed) return;
-    if (!this.isGenerationActive(generation)) return;
+    if (
+      !this.isGenerationActive(generation) ||
+      !this.ownsConsolidationRecheck(generation.sessionIdentity)
+    )
+      return;
     this.pendingConsolidationRecheck = { generation, run };
   }
 
-  /** Invalidate the remembered recheck (latest-trigger context decides). */
-  cancelPendingConsolidationRecheck(): void {
+  /** Only the owning session can veto its pending recheck or idle catch-up. */
+  cancelPendingConsolidationRecheck(sessionIdentity: string): void {
+    if (!this.ownsConsolidationRecheck(sessionIdentity)) return;
     this.pendingConsolidationRecheck = false;
   }
 

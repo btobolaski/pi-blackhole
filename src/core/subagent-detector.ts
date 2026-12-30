@@ -219,8 +219,8 @@ export function probeFromContext(
     }
   };
   // The property access itself throws on a stale ctx: pi invalidates a captured
-  // context by making every session-bound accessor throw, and the footer polls
-  // this probe from a timer. Keep the read inside the guard like the accessors.
+  // context by making every session-bound accessor throw. The below-editor
+  // status widget polls this probe, so guard the property read too.
   const manager = safe(() => ctx?.sessionManager);
   const entries = safe(() => manager?.getEntries?.() ?? []);
   const entryCustomTypes: string[] = [];

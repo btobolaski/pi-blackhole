@@ -407,7 +407,10 @@ export function isDeterministicError(error: unknown): boolean {
   );
 }
 
-/** Detect Pi's "extension ctx is stale" error from session replacement or reload. */
+/**
+ * Detect Pi's stale-context error from session replacement or reload. A stale
+ * context ends the worker attempt; it does not indicate that the model failed.
+ */
 export function isStaleExtensionContextError(error: unknown): boolean {
   let message: string;
   if (error instanceof Error) {

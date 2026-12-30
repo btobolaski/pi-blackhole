@@ -73,6 +73,12 @@ function obsDropped(id: string, coversUpToId: string, observationIds: string[]) 
   };
 }
 
+type SetWidget = (
+  key: string,
+  content: string[] | undefined,
+  options?: { placement: string },
+) => void;
+
 interface Harness {
   fire: (event: string, ...args: unknown[]) => Promise<void>;
   runtime: {
@@ -80,11 +86,7 @@ interface Harness {
     consolidationInFlight: boolean;
     consolidationPhase: string | undefined;
   };
-  setWidget: ReturnType<
-    typeof vi.fn<
-      (key: string, content: string[] | undefined, options?: { placement: string }) => void
-    >
-  >;
+  setWidget: ReturnType<typeof vi.fn<SetWidget>>;
   ctx: Record<string, unknown>;
   entries: () => unknown[];
   setEntries: (entries: unknown[]) => void;
@@ -116,8 +118,7 @@ function setup(configOverrides: Record<string, unknown> = {}): Harness {
   };
   registerStatusBar(pi as never, runtime as never);
 
-  const setWidget =
-    vi.fn<(key: string, content: string[] | undefined, options?: { placement: string }) => void>();
+  const setWidget = vi.fn<SetWidget>();
   // Theme records the style name so tests can assert warning vs dim.
   const theme = { fg: (style: string, text: string) => `${style}:${text}` };
   let branch: unknown[] = [];

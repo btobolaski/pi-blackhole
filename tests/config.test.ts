@@ -630,18 +630,16 @@ describe("Config with model IDs containing slashes and colons", () => {
     expect(config.observerModel).toBeUndefined();
   });
 
-  it("ignores legacy cooldown options", async () => {
+  it.each([
+    ["configured model", { provider: "openrouter", id: "model" }],
+    ["thinking-only modifier", { thinking: "low" }],
+  ])("ignores legacy cooldown options on a %s", async (_label, model) => {
     writeConfig({
-      observerModel: {
-        provider: "openrouter",
-        id: "model",
-        cooldownHours: 12,
-        cooldownMinutesTransient: 15,
-      },
+      observerModel: { ...model, cooldownHours: 12, cooldownMinutesTransient: 15 },
     });
     const { loadUnifiedConfig } = await import("../src/core/unified-config.js");
     const config = loadUnifiedConfig(testDir);
-    expect(config.observerModel).toEqual({ provider: "openrouter", id: "model" });
+    expect(config.observerModel).toEqual(model);
   });
 
   it("parses fallback model arrays", async () => {

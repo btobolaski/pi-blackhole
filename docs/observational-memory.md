@@ -242,10 +242,10 @@ Setting `observeAfterTokens` above `observerChunkMaxTokens` makes every observat
 
 ### Scheduling and coalesced rechecks
 
-Lifecycle triggers (`agent_start`, `turn_end`) re-enter the launch policy through the same gates. A trigger that arrives while a pipeline is already running is not lost: it is remembered as a single **coalesced recheck** — one runtime-owned slot scoped to the session generation — and the finishing pipeline consumes it after its busy-flag, phase and tracked-promise cleanup, for one re-evaluation through the existing retry, configuration and generation gates.
+Lifecycle triggers (`agent_start`, `turn_end`) re-enter the launch policy through the same gates. A trigger for the owning session while a pipeline is running is remembered as a single **coalesced recheck** — one runtime-owned slot scoped to the session generation — and the finishing pipeline consumes it after its busy-flag, phase and tracked-promise cleanup, for one re-evaluation through the existing retry, configuration and generation gates.
 
 - Many busy triggers coalesce into one follow-up. A fresh launch supersedes the slot.
-- The latest trigger context decides: an ineligible context (memory disabled, skipped provider, legacy passive) supersedes and invalidates a remembered request from an earlier one.
+- The latest trigger for the owning session decides. An ineligible trigger (memory disabled, skipped provider, legacy passive) cancels that session's recheck and idle catch-up. Another session sharing the extension cannot replace or cancel them.
 - Content already covered — for example when the active run's in-run drain observed the backlog — consumes the recheck without launching another worker.
 - A no-progress follow-up (e.g. `tool_not_called`) stays stopped until another trigger. An unusable observer cannot restart the pipeline on its own.
 - A session change or disposal invalidates a remembered request via its captured generation; a new session's request is handed to the follow-up when the old pipeline is still unwinding.

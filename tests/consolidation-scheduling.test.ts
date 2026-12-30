@@ -330,7 +330,11 @@ describe("runtime recheck callback failures", () => {
       release = resolve;
     });
     heldReleases.push(release);
-    const pipeline = runtime.launchConsolidationTask({ hasUI: false }, async () => gate);
+    const pipeline = runtime.launchConsolidationTask(
+      { hasUI: false },
+      "callback-session",
+      async () => gate,
+    );
     outstanding.push(pipeline);
     const callback = vi.fn(() => {
       throw new Error("runtime recheck callback failure");
@@ -750,6 +754,61 @@ describe("rechecks preserve the existing launch policy", () => {
     // No recheck ran for the superseded eligible trigger.
     expect(ensureSpy).toHaveBeenCalledTimes(3);
     expect(agents.runObserver).toHaveBeenCalledTimes(1);
+  });
+
+  test.each([false, true])(
+    "an excluded trigger from another session cannot veto parent catch-up (has recheck: %s)",
+    async (hasRecheck) => {
+      const f = makeSchedulingFixture({
+        reflectAfterTokens: 1,
+        sessionModel: { provider: "main" },
+      });
+      f.runtime.config.skipForProviders = ["excluded"];
+      f.runtime.config.subagentMemory = "inherit";
+      f.entries.push(bigSource("covered"));
+      const releaseDropper = f.holdDropper();
+
+      f.fireTurnEnd();
+      await vi.waitFor(() => expect(agents.runDropper).toHaveBeenCalledOnce());
+
+      f.entries.push(bigSource("parent-tail"));
+      if (hasRecheck) f.fireTurnEnd();
+      f.fireTurnEnd(
+        f.makeCtx({
+          model: { provider: "excluded" },
+          sessionManager: { getSessionId: () => "child-session", getBranch: () => [] },
+        }),
+      );
+      releaseDropper();
+      await vi.waitFor(() => expect(f.runtime.consolidationInFlight).toBe(false));
+
+      expect(f.runtime.getCursor("observer")?.entryId).toBe("parent-tail");
+    },
+  );
+
+  test("parent catch-up does not drain a different session below its threshold", async () => {
+    const f = makeSchedulingFixture({ reflectAfterTokens: 1 });
+    f.runtime.config.subagentMemory = "inherit";
+    f.entries.push(bigSource("covered"));
+    const releaseDropper = f.holdDropper();
+
+    f.fireTurnEnd();
+    await vi.waitFor(() => expect(agents.runDropper).toHaveBeenCalledOnce());
+
+    f.entries.push(bigSource("parent-tail"));
+    const child = [rawMessage("child-tail", "below the observer threshold")];
+    f.fireTurnEnd(
+      f.makeCtx({
+        sessionManager: { getSessionId: () => "child-session", getBranch: () => child },
+      }),
+    );
+    releaseDropper();
+    await vi.waitFor(() => expect(f.runtime.consolidationInFlight).toBe(false));
+
+    expect(agents.runObserver.mock.calls.map(([input]) => input.allowedSourceEntryIds)).toEqual([
+      ["covered"],
+      ["parent-tail"],
+    ]);
   });
 
   test("resolves the primary model again on the follow-up", async () => {

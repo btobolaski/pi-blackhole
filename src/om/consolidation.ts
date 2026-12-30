@@ -656,23 +656,17 @@ export function makeModelResolver(
 
 // ── Trigger registration ────────────────────────────────────────────────────
 
-function currentSessionIdentity(ctx: ConsolidationCtx): string | undefined {
-  return ctx.sessionManager.getSessionId?.();
-}
-
 /** Remember a due lifecycle trigger that arrived while a pipeline was busy
  *  (the coalesced recheck, fix-consolidation-lost-wakeup). The stored context
  *  is detached from the busy pipeline and the request carries its own
  *  captured generation, so a session change, disposal or shutdown
  *  invalidates it. The finishing pipeline consumes it after its cleanup. */
-function rememberCoalescedRecheck(pi: ExtensionAPI, runtime: Runtime, ctx: ConsolidationCtx): void {
-  let sessionId: string;
-  try {
-    sessionId = ctx.sessionManager.getSessionId();
-  } catch (error) {
-    if (isStaleExtensionContextError(error)) return;
-    throw error;
-  }
+function rememberCoalescedRecheck(
+  pi: ExtensionAPI,
+  runtime: Runtime,
+  ctx: ConsolidationCtx,
+  sessionId: string,
+): void {
   const generation = runtime.captureGeneration(sessionId);
   if (!runtime.isGenerationActive(generation)) return;
   const detachedCtx: ConsolidationCtx = {
@@ -721,7 +715,7 @@ export function registerConsolidationTrigger(pi: ExtensionAPI, runtime: Runtime)
     // before any other path has loaded config (the entrypoint's load is
     // deferred behind a dynamic import).
     runtime.ensureConfig(sessionCtx.cwd, (msg: string) => sessionCtx.ui?.notify?.(msg, "warning"));
-    runtime.startSession(currentSessionIdentity(sessionCtx));
+    runtime.startSession(sessionCtx.sessionManager.getSessionId?.());
     // Decide subagent-vs-main once per session and register main ancestry for
     // children spawned later. Gating itself stays per-event (see isMemoryEnabled).
     runtime.noteSessionStart(sessionCtx as unknown as SubagentContextLike, event);
@@ -796,11 +790,17 @@ function maybeLaunchConsolidation(
   // Shutdown owns its own bounded observation attempt (if any): no regular
   // consolidation may launch or stay remembered in the shutdown window.
   if (runtime.isConsolidationShutdownSuppressed()) return;
+  let sessionId: string;
+  try {
+    sessionId = ctx.sessionManager.getSessionId();
+  } catch (error) {
+    if (isStaleExtensionContextError(error)) return;
+    throw error;
+  }
   if (!runtime.isMemoryEnabled(ctx)) {
     if (runtime.config.memory !== false) runtime.noteSubagentMemorySkip(ctx);
-    // The latest trigger context decides: an ineligible context supersedes
-    // and invalidates a remembered request from an earlier one.
-    runtime.cancelPendingConsolidationRecheck();
+    // An ineligible trigger supersedes earlier requests for its own session.
+    runtime.cancelPendingConsolidationRecheck(sessionId);
     return;
   }
 
@@ -809,14 +809,14 @@ function maybeLaunchConsolidation(
   // consolidation so it never touches opaque checkpoints.
   // EXPERIMENTAL compat shim — do not extend; see src/core/provider-skip.ts.
   if (matchesSkippedProvider(runtime.config, ctx.model)) {
-    runtime.cancelPendingConsolidationRecheck();
+    runtime.cancelPendingConsolidationRecheck(sessionId);
     return;
   }
 
   // LEGACY: passive check — only applies when new keys are absent (unmigrated config)
   if (runtime.config.compaction === undefined && runtime.config.compactionEngine === undefined) {
     if (runtime.config.passive === true) {
-      runtime.cancelPendingConsolidationRecheck();
+      runtime.cancelPendingConsolidationRecheck(sessionId);
       return;
     }
   }
@@ -825,19 +825,12 @@ function maybeLaunchConsolidation(
     // coalesced recheck is remembered here and the finishing pipeline
     // consumes it after its cleanup, granting exactly one re-entry through
     // this same policy (fix-consolidation-lost-wakeup).
-    rememberCoalescedRecheck(pi, runtime, ctx);
+    rememberCoalescedRecheck(pi, runtime, ctx, sessionId);
     return;
   }
   if (runtime.isConsolidationRetryGated()) return;
 
   // Load and validate cursors from pending file (once per session; re-load on fork)
-  let sessionId: string;
-  try {
-    sessionId = ctx.sessionManager.getSessionId();
-  } catch (error) {
-    if (isStaleExtensionContextError(error)) return;
-    throw error;
-  }
   if (runtime.cursorsLoadedSessionId !== sessionId) {
     if (typeof runtime.loadCursorsFromPending === "function") {
       runtime.loadCursorsFromPending(sessionId);
@@ -875,7 +868,7 @@ function maybeLaunchConsolidation(
 
   // Capture the generation at launch time so we can detect session changes
   // mid-pipeline and abort stale work.
-  const generation = runtime.captureGeneration(currentSessionIdentity(ctx));
+  const generation = runtime.captureGeneration(sessionId);
   if (!runtime.isGenerationActive(generation)) return;
 
   const runId = `consolidation-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 8)}`;
@@ -888,7 +881,7 @@ function maybeLaunchConsolidation(
     sessionManager: ctx.sessionManager,
   };
 
-  void runtime.launchConsolidationTask(ctx, async () =>
+  void runtime.launchConsolidationTask(ctx, sessionId, async () =>
     withDebugLogContext(
       { enabled: runtime.config.debugLog === true, cwd: ctx.cwd, runId },
       async () => {

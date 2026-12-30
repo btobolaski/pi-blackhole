@@ -186,7 +186,7 @@ describe("Runtime.isMemoryEnabled", () => {
     runtime.config.memory = true;
     runtime.config.subagentMemory = "off";
     // Pi reports an invalidated session by throwing on every session-bound
-    // accessor; the footer polls this gate once a second through a captured ctx.
+    // accessor. The status widget polls this gate through a captured context.
     const stale: SubagentContextLike = {
       get sessionManager(): never {
         throw new Error(
